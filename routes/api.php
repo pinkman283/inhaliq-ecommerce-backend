@@ -541,6 +541,15 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
         Route::get('/reports', [AdminAccountingController::class, 'reports']);
         Route::get('/export', [AdminAccountingController::class, 'export']);
 
+        // Multi-Channel Reconciliation Center
+        Route::prefix('reconciliation')->group(function () {
+            Route::get('/status', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'status']);
+            Route::get('/sessions', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'sessions']);
+            Route::post('/courier-settlement', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'courierSettlement']);
+            Route::post('/bank-session', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankSession']);
+            Route::post('/bank-match', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankMatch']);
+        });
+
         // Courier Settlement Statements & Variance Reconciliation
         Route::get('/settlements', [AdminCourierSettlementController::class, 'index']);
         Route::post('/settlements/import-csv', [AdminCourierSettlementController::class, 'importCsv']);

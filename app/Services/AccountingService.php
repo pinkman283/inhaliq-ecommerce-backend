@@ -30,6 +30,9 @@ class AccountingService
      *     reference_id?: int|string|null,
      *     reference_number?: string|null,
      *     created_by_user_id?: int|null,
+     *     posted_by_user_id?: int|null,
+     *     idempotency_key?: string|null,
+     *     source_module?: string|null,
      *     status?: string
      * } $header
      * @param array<int, array{
@@ -42,7 +45,19 @@ class AccountingService
      */
     public static function postJournalEntry(array $header, array $lines): JournalEntry
     {
-        return DB::transaction(function () use ($header, $lines) {
+        // 1. Idempotency Check: if idempotency_key is provided and already exists, return existing entry immediately
+        if (!empty($header['idempotency_key'])) {
+            $existing = JournalEntry::where('idempotency_key', $header['idempotency_key'])->first();
+            if ($existing) {
+                return $existing->load('lines.account');
+            }
+        }
+
+        // 2. Period Lock Guard: verify entry_date falls within an open accounting period
+        $entryDate = Carbon::parse($header['entry_date'] ?? now());
+        PeriodLockGuard::assertOpen($entryDate);
+
+        return DB::transaction(function () use ($header, $lines, $entryDate) {
             $totalDebit = 0.00;
             $totalCredit = 0.00;
             $processedLines = [];
@@ -83,8 +98,8 @@ class AccountingService
                     throw new InvalidArgumentException("Each journal entry line must specify a valid chart_of_account_id or account_code.");
                 }
 
-                $totalDebit += $debit;
-                $totalCredit += $credit;
+                $totalDebit = round($totalDebit + $debit, 2);
+                $totalCredit = round($totalCredit + $credit, 2);
 
                 $processedLines[] = [
                     'chart_of_account_id' => $coaId,
@@ -98,30 +113,24 @@ class AccountingService
                 throw new InvalidArgumentException("A journal entry must have at least one non-zero line.");
             }
 
-            // Enforce double-entry debit == credit equality
-            if (abs($totalDebit - $totalCredit) > 0.02) {
+            // Fixed-point exact equality check: Debits must strictly equal Credits
+            $debitFormatted = sprintf('%.2f', $totalDebit);
+            $creditFormatted = sprintf('%.2f', $totalCredit);
+
+            if ($debitFormatted !== $creditFormatted) {
                 throw new InvalidArgumentException(
-                    "Journal entry is out of balance! Total Debits ($totalDebit) must equal Total Credits ($totalCredit)."
+                    "Journal entry is out of balance! Total Debits (৳{$debitFormatted}) must strictly equal Total Credits (৳{$creditFormatted})."
                 );
             }
 
-            // Micro-rounding adjustment if difference is within 0.02
-            if (abs($totalDebit - $totalCredit) > 0.0001 && count($processedLines) > 1) {
-                $diff = round($totalDebit - $totalCredit, 2);
-                // Adjust on the first credit line or last line
-                $lastIndex = count($processedLines) - 1;
-                if ($diff > 0) {
-                    $processedLines[$lastIndex]['credit'] += $diff;
-                } else {
-                    $processedLines[$lastIndex]['debit'] += abs($diff);
-                }
-            }
-
             // Generate unique entry number
-            $entryDate = Carbon::parse($header['entry_date'] ?? now());
             $datePrefix = 'JE-' . $entryDate->format('Ymd');
             $countToday = JournalEntry::where('entry_number', 'LIKE', "{$datePrefix}-%")->count();
             $entryNumber = sprintf('%s-%04d', $datePrefix, $countToday + 1);
+
+            $postedBy = $header['posted_by_user_id'] 
+                ?? $header['created_by_user_id'] 
+                ?? (auth()->check() ? auth()->id() : null);
 
             $journalEntry = JournalEntry::create([
                 'entry_number' => $entryNumber,
@@ -129,9 +138,15 @@ class AccountingService
                 'reference_type' => $header['reference_type'] ?? null,
                 'reference_id' => $header['reference_id'] ?? null,
                 'reference_number' => $header['reference_number'] ?? null,
-                'narration' => $header['narration'],
+                'narration' => $header['narration'] ?? $header['description'] ?? 'General Journal Entry',
                 'status' => $header['status'] ?? 'posted',
                 'created_by_user_id' => $header['created_by_user_id'] ?? null,
+                'posted_at' => now(),
+                'posted_by_user_id' => $postedBy,
+                'is_reversed' => false,
+                'reversal_entry_id' => null,
+                'idempotency_key' => $header['idempotency_key'] ?? null,
+                'source_module' => $header['source_module'] ?? null,
             ]);
 
             foreach ($processedLines as $pLine) {
@@ -142,6 +157,64 @@ class AccountingService
             self::syncBankBalances();
 
             return $journalEntry->load('lines.account');
+        });
+    }
+
+    /**
+     * Immutably reverse a posted journal entry with contra lines and audit linking.
+     */
+    public static function reverseJournalEntry(JournalEntry $entry, string $reason, ?int $userId = null): JournalEntry
+    {
+        if ($entry->is_reversed) {
+            throw new InvalidArgumentException("Journal entry {$entry->entry_number} has already been reversed.");
+        }
+
+        if ($entry->status !== 'posted') {
+            throw new InvalidArgumentException("Only posted journal entries can be reversed.");
+        }
+
+        $entry->loadMissing('lines.account');
+        if ($entry->lines->isEmpty()) {
+            throw new InvalidArgumentException("Cannot reverse an empty journal entry.");
+        }
+
+        // Build contra lines (Debits become Credits, Credits become Debits)
+        $contraLines = [];
+        foreach ($entry->lines as $line) {
+            $contraLines[] = [
+                'chart_of_account_id' => $line->chart_of_account_id,
+                'debit' => (float) $line->credit,
+                'credit' => (float) $line->debit,
+                'memo' => "Reversal: " . ($line->memo ?: "Line {$line->id} of {$entry->entry_number}"),
+            ];
+        }
+
+        $header = [
+            'entry_date' => now()->toDateString(),
+            'reference_type' => 'Reversal',
+            'reference_id' => $entry->id,
+            'reference_number' => 'REV-' . $entry->entry_number,
+            'narration' => "Reversal of entry {$entry->entry_number}: {$reason}",
+            'created_by_user_id' => $userId ?: (auth()->check() ? auth()->id() : null),
+            'posted_by_user_id' => $userId ?: (auth()->check() ? auth()->id() : null),
+            'source_module' => $entry->source_module ?: 'GL_REVERSAL',
+            'status' => 'posted',
+        ];
+
+        return DB::transaction(function () use ($entry, $header, $contraLines) {
+            $reversalEntry = self::postJournalEntry($header, $contraLines);
+
+            // Link original and reversal
+            $entry->update([
+                'is_reversed' => true,
+                'reversal_entry_id' => $reversalEntry->id,
+            ]);
+
+            $reversalEntry->update([
+                'reversal_entry_id' => $entry->id,
+            ]);
+
+            return $reversalEntry;
         });
     }
 
@@ -171,6 +244,13 @@ class AccountingService
         $orderDate = $order->created_at ?: now();
         $isPaid = $order->payment_status === 'paid';
         $isPos = $order->order_source === 'pos';
+        $isDelivered = $order->order_status === 'delivered';
+
+        // Under IFRS 15, for online orders, revenue and inventory relief are recognized upon delivery!
+        // Unconfirmed or pending online orders do not recognize revenue before fulfillment.
+        if (!$isPos && !$isDelivered) {
+            return null;
+        }
 
         $totalAmount = round((float) $order->total_amount, 2);
         $subtotal = round((float) $order->subtotal, 2);
@@ -191,17 +271,20 @@ class AccountingService
         $totalDiscountAmount = round($discount + $shippingDiscount, 2);
         $grossShipping = round($shipping + $shippingDiscount, 2);
 
-        // Determine payment account code
-        $paymentAccountCode = '1100'; // Accounts Receivable by default
-        if ($isPaid) {
+        // Determine clearing / funding account code
+        $paymentAccountCode = '1120'; // Default for online COD orders: Courier COD Clearing / In-Transit Cash
+        if ($isPos) {
             $method = strtolower($order->payment_method ?? '');
-            if ($isPos || in_array($method, ['cash', 'cash_on_delivery', 'cod'])) {
-                $paymentAccountCode = '1010'; // Cash on Hand
-            } elseif (in_array($method, ['bkash', 'nagad', 'rocket', 'upay', 'mfs'])) {
+            if (in_array($method, ['bkash', 'nagad', 'rocket', 'upay', 'mfs'])) {
                 $paymentAccountCode = '1030'; // Digital Wallets / MFS
-            } else {
+            } elseif (in_array($method, ['card', 'bank', 'bank_transfer', 'pos_terminal'])) {
                 $paymentAccountCode = '1020'; // Main Bank Account
+            } else {
+                $paymentAccountCode = '1010'; // Cash on Hand (POS cash drawer)
             }
+        } elseif ($isPaid) {
+            // For delivered prepaid orders, relieve the unearned Customer Advances liability
+            $paymentAccountCode = '2020'; // Customer Advances & Store Credit
         }
 
         $revenueAccountCode = $isPos ? '4020' : '4010'; // POS Sales vs Online Sales
@@ -293,6 +376,8 @@ class AccountingService
             'reference_number' => $order->order_number,
             'narration' => "Sale recognized for Order #{$order->order_number} ({$order->customer_name})",
             'created_by_user_id' => $order->cashier_user_id ?: $order->user_id,
+            'idempotency_key' => "ORD-SALE-{$order->id}",
+            'source_module' => 'SALES_ORDER',
             'status' => 'posted',
         ];
 
@@ -422,6 +507,77 @@ class AccountingService
             'reference_number' => $receipt->receipt_number,
             'narration' => "Procurement Inventory Received from {$receipt->vendor?->name} (PO #{$receipt->purchaseOrder?->po_number})",
             'created_by_user_id' => $receipt->received_by_user_id,
+            'status' => 'posted',
+        ];
+
+        return self::postJournalEntry($header, $lines);
+    }
+
+    /**
+     * Post operational OrderPayment to the General Ledger.
+     * Aligns with IFRS 15:
+     * - If order is not yet delivered (prepayment): Debit Cash/Bank/MFS, Credit Customer Advances (2020)
+     * - If order is delivered / POS: Debit Cash/Bank/MFS, Credit Courier COD Clearing (1120) or Accounts Receivable (1100)
+     */
+    public static function postOrderPayment(\App\Models\OrderPayment $payment): ?JournalEntry
+    {
+        if ($payment->status !== 'completed') {
+            return null;
+        }
+
+        $amount = round((float) $payment->amount, 2);
+        if ($amount <= 0) {
+            return null;
+        }
+
+        $order = $payment->order;
+        $method = strtolower($payment->payment_method ?? '');
+
+        // Determine Debit Account (Asset: where the money entered)
+        $debitCode = '1020'; // Main Bank Account default
+        if (in_array($method, ['cash', 'pos_cash'])) {
+            $debitCode = '1010'; // Cash on Hand
+        } elseif (in_array($method, ['bkash', 'nagad', 'rocket', 'upay', 'mfs'])) {
+            $debitCode = '1030'; // Digital Wallets / MFS
+        } elseif (in_array($method, ['sslcommerz', 'online', 'card', 'gateway'])) {
+            $debitCode = '1140'; // Payment Gateway Receivables
+        }
+
+        // Determine Credit Account (Liability/Clearing: what is being cleared)
+        $isDelivered = $order && $order->order_status === 'delivered';
+        $isPos = $order && $order->order_source === 'pos';
+
+        if (!$isDelivered && !$isPos) {
+            // Unearned customer advance prior to fulfillment
+            $creditCode = '2020'; // Customer Advances & Store Credit
+        } else {
+            // Delivered order: clear Courier COD clearing or Accounts Receivable
+            $creditCode = ($method === 'cash_on_delivery' || $payment->provider === 'courier') ? '1120' : '1100';
+        }
+
+        $lines = [
+            [
+                'account_code' => $debitCode,
+                'debit' => $amount,
+                'credit' => 0.00,
+                'memo' => "Payment collection for Order #{$order?->order_number} via {$payment->payment_method}",
+            ],
+            [
+                'account_code' => $creditCode,
+                'debit' => 0.00,
+                'credit' => $amount,
+                'memo' => "Payment offset on Order #{$order?->order_number}",
+            ],
+        ];
+
+        $header = [
+            'entry_date' => $payment->collected_at ?: $payment->created_at ?: now(),
+            'reference_type' => 'OrderPayment',
+            'reference_id' => $payment->id,
+            'reference_number' => $payment->payment_number,
+            'narration' => "Payment collection recorded: {$payment->payment_number} (৳{$amount}) for Order #{$order?->order_number}",
+            'idempotency_key' => "OPAY-{$payment->id}",
+            'source_module' => 'ORDER_PAYMENT',
             'status' => 'posted',
         ];
 
@@ -1150,13 +1306,19 @@ class AccountingService
             '1020' => ['account_name' => 'Main Business Bank Account', 'account_type' => 'asset', 'is_system' => true],
             '1030' => ['account_name' => 'Digital Wallets & MFS', 'account_type' => 'asset', 'is_system' => true],
             '1100' => ['account_name' => 'Accounts Receivable (A/R)', 'account_type' => 'asset', 'is_system' => true],
+            '1120' => ['account_name' => 'Courier COD Clearing / In-Transit Cash', 'account_type' => 'asset', 'is_system' => true],
+            '1130' => ['account_name' => 'Input VAT Receivable', 'account_type' => 'asset', 'is_system' => true],
+            '1140' => ['account_name' => 'Payment Gateway Receivables', 'account_type' => 'asset', 'is_system' => true],
             '1200' => ['account_name' => 'Merchandise Inventory', 'account_type' => 'asset', 'is_system' => true],
             '1500' => ['account_name' => 'Equipment & Fixed Assets', 'account_type' => 'asset', 'is_system' => false],
             '2010' => ['account_name' => 'Accounts Payable (A/P)', 'account_type' => 'liability', 'is_system' => true],
             '2020' => ['account_name' => 'Customer Advances & Store Credit', 'account_type' => 'liability', 'is_system' => true],
             '2030' => ['account_name' => 'Sales Tax / VAT Payable', 'account_type' => 'liability', 'is_system' => true],
+            '2040' => ['account_name' => 'Accrued Operational Liabilities', 'account_type' => 'liability', 'is_system' => true],
+            '3000' => ['account_name' => 'Opening Balance Equity', 'account_type' => 'equity', 'is_system' => true],
             '3010' => ['account_name' => "Owner's Capital", 'account_type' => 'equity', 'is_system' => true],
             '3020' => ['account_name' => 'Retained Earnings', 'account_type' => 'equity', 'is_system' => true],
+            '3030' => ['account_name' => "Owner's Drawings", 'account_type' => 'equity', 'is_system' => true],
             '4010' => ['account_name' => 'Online Sales Revenue', 'account_type' => 'revenue', 'is_system' => true],
             '4020' => ['account_name' => 'POS & In-Store Sales Revenue', 'account_type' => 'revenue', 'is_system' => true],
             '4030' => ['account_name' => 'Shipping & Delivery Income', 'account_type' => 'revenue', 'is_system' => true],
@@ -1165,8 +1327,15 @@ class AccountingService
             '5010' => ['account_name' => 'Cost of Goods Sold - Online', 'account_type' => 'cogs', 'is_system' => true],
             '5020' => ['account_name' => 'Cost of Goods Sold - POS', 'account_type' => 'cogs', 'is_system' => true],
             '5030' => ['account_name' => 'Inventory Shrinkage & Loss', 'account_type' => 'cogs', 'is_system' => false],
+            '6010' => ['account_name' => 'Rent & Facility Expense', 'account_type' => 'expense', 'is_system' => false],
+            '6020' => ['account_name' => 'Salaries & Staff Compensation', 'account_type' => 'expense', 'is_system' => false],
+            '6030' => ['account_name' => 'Marketing & Advertising', 'account_type' => 'expense', 'is_system' => false],
             '6040' => ['account_name' => 'Courier & Logistics Expense', 'account_type' => 'expense', 'is_system' => false],
+            '6050' => ['account_name' => 'Utilities, Electric & Internet', 'account_type' => 'expense', 'is_system' => false],
+            '6060' => ['account_name' => 'Software & Technology Services', 'account_type' => 'expense', 'is_system' => false],
             '6070' => ['account_name' => 'Payment Gateway & Banking Fees', 'account_type' => 'expense', 'is_system' => false],
+            '6080' => ['account_name' => 'Cash Over / Short', 'account_type' => 'expense', 'is_system' => false],
+            '6090' => ['account_name' => 'General & Miscellaneous Expenses', 'account_type' => 'expense', 'is_system' => false],
         ];
 
         if (isset($coreSystemAccounts[$cleanCode])) {

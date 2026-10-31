@@ -581,44 +581,73 @@ class AdminReportController extends Controller
     }
 
     /**
-     * 12. Realized Profit Report
+     * 12. Realized Profit Report (Authoritative General Ledger & FIFO Cost Layers)
      */
     private function getProfitReport(Carbon $start, Carbon $end): array
     {
-        $orders = Order::whereBetween('created_at', [$start, $end])
-            ->whereNotIn('status', ['cancelled', 'returned'])
-            ->get();
+        $startDateStr = $start->toDateString();
+        $endDateStr = $end->toDateString();
 
-        $grossSales = $orders->sum('total_amount');
-        $discounts = $orders->sum('discount_amount');
-        $netSales = $grossSales - $discounts;
+        // 1. Authoritative Gross Revenue from General Ledger
+        $revenueCoaIds = \App\Models\ChartOfAccount::whereIn('account_code', ['4010', '4020', '4030'])->pluck('id');
+        $contraCoaIds = \App\Models\ChartOfAccount::whereIn('account_code', ['4090', '4095'])->pluck('id');
+        $cogsCoaIds = \App\Models\ChartOfAccount::whereIn('account_code', ['5010', '5020', '5030'])->pluck('id');
+        $expenseCoaIds = \App\Models\ChartOfAccount::where('account_type', 'expense')->pluck('id');
 
-        // Approximate or FIFO COGS
-        $totalCogs = 0;
-        foreach ($orders as $o) {
-            if ($o->cogs_amount && $o->cogs_amount > 0) {
-                $totalCogs += (float) $o->cogs_amount;
-            } else {
-                $totalCogs += ((float) $o->total_amount) * 0.58; // 58% avg COGS
-            }
+        $grossSales = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $revenueCoaIds)
+            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
+                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
+            })->sum('credit');
+
+        $discounts = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $contraCoaIds)
+            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
+                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
+            })->sum('debit');
+
+        // Fallback to delivered orders if GL entries are not yet posted for this period
+        if ($grossSales <= 0) {
+            $deliveredOrders = Order::whereBetween('created_at', [$start, $end])
+                ->where('order_status', 'delivered')
+                ->get();
+            $grossSales = (float) $deliveredOrders->sum('total_amount');
+            $discounts = (float) $deliveredOrders->sum('discount_amount');
         }
 
-        $grossProfit = $netSales - $totalCogs;
+        $netSales = max(0.00, round($grossSales - $discounts, 2));
 
-        // Operating Expenses
-        $expenses = Expense::whereBetween('expense_date', [$start->toDateString(), $end->toDateString()])->sum('amount');
-        $netProfit = $grossProfit - $expenses;
+        // 2. Exact FIFO Cost of Goods Sold from General Ledger or OrderItemCostLayers
+        $totalCogs = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $cogsCoaIds)
+            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
+                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
+            })->selectRaw('SUM(debit) - SUM(credit) as net_cogs')->value('net_cogs') ?? 0.00;
+
+        if ($totalCogs <= 0) {
+            // Compute real FIFO cost from delivered orders
+            $totalCogs = (float) Order::whereBetween('created_at', [$start, $end])
+                ->where('order_status', 'delivered')
+                ->sum('cogs_amount');
+        }
+
+        $grossProfit = round($netSales - $totalCogs, 2);
+
+        // 3. Operating Expenses from General Ledger
+        $expenses = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $expenseCoaIds)
+            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
+                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
+            })->selectRaw('SUM(debit) - SUM(credit) as net_exp')->value('net_exp') ?? (float) Expense::whereBetween('expense_date', [$startDateStr, $endDateStr])->sum('amount');
+
+        $netProfit = round($grossProfit - $expenses, 2);
 
         $margin = $netSales > 0 ? round(($grossProfit / $netSales) * 100, 1) : 0;
         $netMargin = $netSales > 0 ? round(($netProfit / $netSales) * 100, 1) : 0;
 
         $breakdown = [
-            ['metric' => 'Gross Sales Revenue', 'amount' => round($grossSales, 2), 'notes' => 'All valid customer orders'],
-            ['metric' => 'Less: Discounts & Promos', 'amount' => -round($discounts, 2), 'notes' => 'Coupon & line-item deductions'],
-            ['metric' => 'Net Sales', 'amount' => round($netSales, 2), 'notes' => 'Topline net sales'],
-            ['metric' => 'Less: Cost of Goods Sold (COGS)', 'amount' => -round($totalCogs, 2), 'notes' => 'FIFO inventory product costs'],
+            ['metric' => 'Gross Sales Revenue', 'amount' => round($grossSales, 2), 'notes' => 'Authoritative delivered revenue from General Ledger'],
+            ['metric' => 'Less: Discounts & Promos', 'amount' => -round($discounts, 2), 'notes' => 'Coupon codes, free shipping & promotional allowances'],
+            ['metric' => 'Net Sales', 'amount' => round($netSales, 2), 'notes' => 'Recognized topline net sales under IFRS 15'],
+            ['metric' => 'Less: Cost of Goods Sold (COGS)', 'amount' => -round($totalCogs, 2), 'notes' => 'Exact FIFO inventory acquisition cost'],
             ['metric' => 'Gross Profit', 'amount' => round($grossProfit, 2), 'notes' => "Gross Margin: {$margin}%"],
-            ['metric' => 'Less: Operating Expenses', 'amount' => -round($expenses, 2), 'notes' => 'Salaries, utilities, marketing, rent'],
+            ['metric' => 'Less: Operating Expenses', 'amount' => -round($expenses, 2), 'notes' => 'Salaries, utilities, marketing, rent, courier charges'],
             ['metric' => 'Realized Net Operating Profit', 'amount' => round($netProfit, 2), 'notes' => "Net Margin: {$netMargin}%"],
         ];
 
