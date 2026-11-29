@@ -443,15 +443,30 @@ class AdminSettingsController extends Controller
 
         $metaSettings = $meta?->settings ?? [];
 
+        $rawContainerId = $gtm?->credentials['container_id'] ?? null;
+        $validContainerId = (is_string($rawContainerId) && preg_match('/^GTM-[A-Z0-9]{4,16}$/i', $rawContainerId))
+            ? $rawContainerId
+            : null;
+
+        $rawDataLayer = $gtm?->settings['data_layer_name'] ?? 'dataLayer';
+        $validDataLayer = (is_string($rawDataLayer) && preg_match('/^[a-zA-Z_$][a-zA-Z0-9_$]{0,49}$/', $rawDataLayer))
+            ? $rawDataLayer
+            : null;
+
+        $rawPixelId = $meta?->credentials['pixel_id'] ?? null;
+        $validPixelId = (is_string($rawPixelId) && preg_match('/^[0-9]{5,25}$/', $rawPixelId))
+            ? $rawPixelId
+            : null;
+
         return response()->json([
             'gtm' => [
-                'enabled' => (bool) ($gtm && !empty($gtm->credentials['container_id'])),
-                'container_id' => $gtm?->credentials['container_id'] ?? null,
-                'data_layer_name' => $gtm?->settings['data_layer_name'] ?? 'dataLayer',
+                'enabled' => (bool) ($gtm && $validContainerId !== null && $validDataLayer !== null),
+                'container_id' => $validContainerId,
+                'data_layer_name' => $validDataLayer ?? 'dataLayer',
             ],
             'meta_pixel' => [
-                'enabled' => (bool) ($meta && !empty($meta->credentials['pixel_id'])),
-                'pixel_id' => $meta?->credentials['pixel_id'] ?? null,
+                'enabled' => (bool) ($meta && $validPixelId !== null),
+                'pixel_id' => $validPixelId,
                 'settings' => [
                     'auto_pageview' => (bool) ($metaSettings['auto_pageview'] ?? true),
                     'track_view_content' => (bool) ($metaSettings['track_view_content'] ?? true),

@@ -7,6 +7,7 @@ use App\Models\AuditLog;
 use App\Models\Integration;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class AdminIntegrationController extends Controller
 {
@@ -85,6 +86,14 @@ class AdminIntegrationController extends Controller
             $integration->is_enabled = (bool) $validated['is_enabled'];
         }
 
+        // Strict server-side format validation for dynamic storefront tracking scripts
+        $this->validateTrackingConfiguration(
+            $provider,
+            $integration->credentials ?? [],
+            $integration->settings ?? [],
+            (bool) $integration->is_enabled
+        );
+
         if (array_key_exists('is_test_mode', $validated)) {
             $integration->is_test_mode = (bool) $validated['is_test_mode'];
         }
@@ -123,6 +132,54 @@ class AdminIntegrationController extends Controller
             'message' => "Integration '{$integration->name}' updated successfully.",
             'integration' => $response,
         ]);
+    }
+
+    /**
+     * Validate dynamic storefront tracking parameters against strict allowlists.
+     */
+    private function validateTrackingConfiguration(
+        string $provider,
+        array $credentials,
+        array $settings,
+        bool $isEnabled
+    ): void {
+        if ($provider === 'meta_pixel') {
+            $pixelId = $credentials['pixel_id'] ?? null;
+            $hasPixelId = $pixelId !== null && $pixelId !== '';
+            if (($isEnabled && !$hasPixelId) || ($hasPixelId && (!is_string($pixelId) || !preg_match('/^[0-9]{5,25}$/', $pixelId)))) {
+                throw ValidationException::withMessages([
+                    'credentials.pixel_id' => ['Meta Pixel ID must be a 5-25 digit numeric identifier.'],
+                ]);
+            }
+        }
+
+        if ($provider === 'google_tag_manager') {
+            $containerId = $credentials['container_id'] ?? null;
+            $hasContainerId = $containerId !== null && $containerId !== '';
+            if (($isEnabled && !$hasContainerId) || ($hasContainerId && (!is_string($containerId) || !preg_match('/^GTM-[A-Z0-9]{4,16}$/i', $containerId)))) {
+                throw ValidationException::withMessages([
+                    'credentials.container_id' => ['GTM Container ID must match format GTM-XXXX (4-16 alphanumeric characters).'],
+                ]);
+            }
+
+            $dataLayerName = $settings['data_layer_name'] ?? null;
+            $hasDataLayer = $dataLayerName !== null && $dataLayerName !== '';
+            $reserved = [
+                'window', 'document', 'eval', 'function', 'constructor',
+                '__proto__', 'prototype', 'globalThis', 'self', 'top',
+                'parent', 'frames', 'location', 'history', 'localStorage',
+                'sessionStorage', 'cookie',
+            ];
+            if ($hasDataLayer && (
+                !is_string($dataLayerName) ||
+                !preg_match('/^[a-zA-Z_$][a-zA-Z0-9_$]{0,49}$/', $dataLayerName) ||
+                in_array(strtolower($dataLayerName), array_map('strtolower', $reserved), true)
+            )) {
+                throw ValidationException::withMessages([
+                    'settings.data_layer_name' => ['Data Layer Name must be a valid JavaScript identifier (max 50 characters).'],
+                ]);
+            }
+        }
     }
 
     public function toggle(Request $request, string $provider): JsonResponse
