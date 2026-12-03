@@ -439,8 +439,11 @@ class AdminSettingsController extends Controller
     public function publicTrackingScripts(): JsonResponse
     {
         $gtm = Integration::where('provider', 'google_tag_manager')->where('is_enabled', true)->first();
+        $ga4 = Integration::where('provider', 'ga4')->where('is_enabled', true)->first();
         $meta = Integration::where('provider', 'meta_pixel')->where('is_enabled', true)->first();
 
+        $gtmSettings = $gtm?->settings ?? [];
+        $ga4Settings = $ga4?->settings ?? [];
         $metaSettings = $meta?->settings ?? [];
 
         $rawContainerId = $gtm?->credentials['container_id'] ?? null;
@@ -448,9 +451,14 @@ class AdminSettingsController extends Controller
             ? $rawContainerId
             : null;
 
-        $rawDataLayer = $gtm?->settings['data_layer_name'] ?? 'dataLayer';
+        $rawDataLayer = $gtmSettings['data_layer_name'] ?? 'dataLayer';
         $validDataLayer = (is_string($rawDataLayer) && preg_match('/^[a-zA-Z_$][a-zA-Z0-9_$]{0,49}$/', $rawDataLayer))
             ? $rawDataLayer
+            : null;
+
+        $rawMeasurementId = $ga4?->credentials['measurement_id'] ?? null;
+        $validMeasurementId = (is_string($rawMeasurementId) && preg_match('/^G-[A-Z0-9]{6,16}$/i', $rawMeasurementId))
+            ? strtoupper($rawMeasurementId)
             : null;
 
         $rawPixelId = $meta?->credentials['pixel_id'] ?? null;
@@ -458,23 +466,41 @@ class AdminSettingsController extends Controller
             ? $rawPixelId
             : null;
 
+        $normalizeEventSettings = fn (array $src): array => [
+            'auto_pageview' => (bool) ($src['auto_pageview'] ?? true),
+            'track_view_content' => (bool) ($src['track_view_content'] ?? true),
+            'track_search' => (bool) ($src['track_search'] ?? true),
+            'track_add_to_cart' => (bool) ($src['track_add_to_cart'] ?? true),
+            'track_initiate_checkout' => (bool) ($src['track_initiate_checkout'] ?? true),
+            'track_add_payment_info' => (bool) ($src['track_add_payment_info'] ?? true),
+            'track_purchase' => (bool) ($src['track_purchase'] ?? true),
+        ];
+
+        $ga4ServerEnabled = (bool) (
+            $ga4
+            && $validMeasurementId !== null
+            && !empty(trim((string) ($ga4->credentials['api_secret'] ?? '')))
+        );
+
         return response()->json([
             'gtm' => [
                 'enabled' => (bool) ($gtm && $validContainerId !== null && $validDataLayer !== null),
                 'container_id' => $validContainerId,
                 'data_layer_name' => $validDataLayer ?? 'dataLayer',
+                'settings' => $normalizeEventSettings($gtmSettings),
+            ],
+            'ga4' => [
+                'enabled' => (bool) ($ga4 && $validMeasurementId !== null),
+                'measurement_id' => $validMeasurementId,
+                'server_enabled' => $ga4ServerEnabled,
+                'settings' => array_merge($normalizeEventSettings($ga4Settings), [
+                    'disable_browser_when_gtm_active' => (bool) ($ga4Settings['disable_browser_when_gtm_active'] ?? false),
+                ]),
             ],
             'meta_pixel' => [
                 'enabled' => (bool) ($meta && $validPixelId !== null),
                 'pixel_id' => $validPixelId,
-                'settings' => [
-                    'auto_pageview' => (bool) ($metaSettings['auto_pageview'] ?? true),
-                    'track_view_content' => (bool) ($metaSettings['track_view_content'] ?? true),
-                    'track_search' => (bool) ($metaSettings['track_search'] ?? true),
-                    'track_add_to_cart' => (bool) ($metaSettings['track_add_to_cart'] ?? true),
-                    'track_initiate_checkout' => (bool) ($metaSettings['track_initiate_checkout'] ?? true),
-                    'track_purchase' => (bool) ($metaSettings['track_purchase'] ?? true),
-                ],
+                'settings' => $normalizeEventSettings($metaSettings),
             ],
         ]);
     }

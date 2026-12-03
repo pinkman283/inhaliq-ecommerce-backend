@@ -26,21 +26,58 @@ class AdminController extends Controller
         // Recent orders
         $recentOrders = Order::latest()->take(8)->with('items')->get();
 
-        // Top selling products
-        $topProducts = Product::with('primaryImage')
-            ->orderBy('review_count', 'desc')
+        // Top selling products ordered by realized non-cancelled order volume (fallback cleanly when zero sales exist)
+        $topSoldIds = \App\Models\OrderItem::query()
+            ->join('orders', 'order_items.order_id', '=', 'orders.id')
+            ->whereNotIn('orders.order_status', ['cancelled', 'returned', 'refunded'])
+            ->selectRaw('order_items.product_id, SUM(order_items.quantity) as total_qty')
+            ->groupBy('order_items.product_id')
+            ->orderByDesc('total_qty')
             ->take(5)
-            ->get();
+            ->pluck('order_items.product_id')
+            ->all();
 
-        // Monthly revenue breakdown (sample 6 months)
-        $salesTrend = [
-            ['month' => 'Mar', 'sales' => 14200, 'orders' => 48],
-            ['month' => 'Apr', 'sales' => 18900, 'orders' => 64],
-            ['month' => 'May', 'sales' => 24500, 'orders' => 82],
-            ['month' => 'Jun', 'sales' => 31200, 'orders' => 105],
-            ['month' => 'Jul', 'sales' => 28400, 'orders' => 96],
-            ['month' => 'Aug', 'sales' => 39800, 'orders' => 134],
-        ];
+        $topProducts = !empty($topSoldIds)
+            ? Product::with('primaryImage')->whereIn('id', $topSoldIds)->get()
+                ->sortBy(fn ($p) => array_search($p->id, $topSoldIds, true))
+                ->values()
+            : Product::with('primaryImage')->orderByDesc('is_best_seller')->orderByDesc('id')->take(5)->get();
+
+        // Real monthly revenue, COGS, and expense trend over the last 6 calendar months
+        $sixMonthsStart = \Carbon\Carbon::now()->subMonths(5)->startOfMonth();
+        $monthlyOrders = Order::where('created_at', '>=', $sixMonthsStart)
+            ->whereNotIn('order_status', ['cancelled', 'refunded'])
+            ->selectRaw("YEAR(created_at) as yr, MONTH(created_at) as mo, COUNT(*) as order_count, COALESCE(SUM(total_amount), 0) as sales_sum, COALESCE(SUM(cogs_amount), 0) as cogs_sum")
+            ->groupByRaw('YEAR(created_at), MONTH(created_at)')
+            ->get()
+            ->keyBy(fn ($r) => sprintf('%04d-%02d', (int) $r->yr, (int) $r->mo));
+
+        $monthlyExpenses = \App\Models\Expense::where('expense_date', '>=', $sixMonthsStart->toDateString())
+            ->selectRaw("YEAR(expense_date) as yr, MONTH(expense_date) as mo, COALESCE(SUM(amount), 0) as exp_sum")
+            ->groupByRaw('YEAR(expense_date), MONTH(expense_date)')
+            ->get()
+            ->keyBy(fn ($r) => sprintf('%04d-%02d', (int) $r->yr, (int) $r->mo));
+
+        $salesTrend = [];
+        for ($i = 5; $i >= 0; $i--) {
+            $cursor = \Carbon\Carbon::now()->subMonths($i);
+            $ym = $cursor->format('Y-m');
+            $oRow = $monthlyOrders->get($ym);
+            $eRow = $monthlyExpenses->get($ym);
+
+            $salesVal = round((float) ($oRow->sales_sum ?? 0), 2);
+            $cogsVal = round((float) ($oRow->cogs_sum ?? 0), 2);
+            $expVal = round((float) ($eRow->exp_sum ?? 0), 2);
+
+            $salesTrend[] = [
+                'month' => $cursor->format('M'),
+                'sales' => $salesVal,
+                'orders' => (int) ($oRow->order_count ?? 0),
+                'cogs' => $cogsVal,
+                'expenses' => $expVal,
+                'profit' => round($salesVal - $cogsVal - $expVal, 2),
+            ];
+        }
 
         return response()->json([
             'stats' => [

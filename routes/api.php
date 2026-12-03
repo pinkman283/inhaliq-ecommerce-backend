@@ -151,7 +151,7 @@ Route::get('/sitemap.xml', [AdminSettingsController::class, 'sitemapXml']);
 Route::get('/integrations/tracking', [AdminSettingsController::class, 'publicTrackingScripts']);
 Route::get('/system/redis-config', [AdminIntegrationController::class, 'getRedisConfig']);
 Route::post('/products/{productId}/reviews', [ReviewController::class, 'store'])->middleware('sliding-throttle:customer-reviews');
-Route::post('/telemetry/pageview', [TelemetryController::class, 'recordPageView']);
+Route::post('/telemetry/pageview', [TelemetryController::class, 'recordPageView'])->middleware('sliding-throttle:telemetry-pageview');
 
 // Dynamic Storefront Header Navigation
 Route::get('/navigation/header', [PublicNavigationController::class, 'header']);
@@ -792,6 +792,9 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
     // Third-Party Integrations Hub
     Route::prefix('integrations')->group(function () {
         Route::get('/', [AdminIntegrationController::class, 'index']);
+        Route::get('/conversion-dispatches', [AdminIntegrationController::class, 'conversionDispatches']);
+        Route::post('/conversion-dispatches/recover', [AdminIntegrationController::class, 'recoverConversionDispatches']);
+        Route::post('/conversion-dispatches/{id}/retry', [AdminIntegrationController::class, 'retryConversionDispatch']);
         Route::get('/{provider}', [AdminIntegrationController::class, 'show']);
         Route::put('/{provider}', [AdminIntegrationController::class, 'update']);
         Route::post('/{provider}/toggle', [AdminIntegrationController::class, 'toggle']);

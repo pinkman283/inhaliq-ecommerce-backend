@@ -174,7 +174,7 @@ class RefundAdjustmentService
      */
     public function issue(RefundAdjustment $adjustment, ?User $actor = null, array $options = []): RefundAdjustment
     {
-        return DB::transaction(function () use ($adjustment, $actor, $options) {
+        $issued = DB::transaction(function () use ($adjustment, $actor, $options) {
             $lockedAdj = RefundAdjustment::where('id', $adjustment->id)->lockForUpdate()->firstOrFail();
 
             if ($lockedAdj->status === 'issued') {
@@ -381,6 +381,74 @@ class RefundAdjustmentService
 
             return $lockedAdj->fresh(['items', 'order.salesInvoice', 'orderReturn', 'orderPayment', 'storeCreditTransaction', 'journalEntry']);
         });
+
+        $this->enqueueRealizedRefundIfEligible($issued);
+
+        return $issued;
+    }
+
+    /**
+     * Emit GA4 Measurement Protocol `refund` strictly for genuinely issued monetary or store-credit
+     * refunds with verified underlying cash/wallet settlement; excludes receivable_credit waivers and reversals.
+     */
+    private function enqueueRealizedRefundIfEligible(RefundAdjustment $adjustment): void
+    {
+        if (
+            $adjustment->status !== 'issued'
+            || $adjustment->settlement_channel === 'receivable_credit'
+            || (float) ($adjustment->adjustment_amount ?? 0) <= 0
+        ) {
+            return;
+        }
+
+        $hasRealizedSettlement = $adjustment->settlement_channel === 'store_credit'
+            ? ($adjustment->store_credit_transaction_id !== null)
+            : ($adjustment->order_payment_id !== null);
+
+        if (!$hasRealizedSettlement) {
+            return;
+        }
+
+        \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($adjustment) {
+            $freshAdj = RefundAdjustment::with(['items', 'order.items'])->find($adjustment->id);
+            if (
+                !$freshAdj
+                || $freshAdj->status !== 'issued'
+                || $freshAdj->settlement_channel === 'receivable_credit'
+                || !$freshAdj->order
+            ) {
+                return;
+            }
+
+            $amount = round((float) $freshAdj->adjustment_amount, 2);
+            $context = [
+                'value' => $amount,
+                'refund_adjustment_id' => $freshAdj->id,
+                'order_return_id' => $freshAdj->order_return_id,
+                'include_items' => false,
+            ];
+
+            // Include exact item lines ONLY for full item-linked return refunds whose line sum matches the adjustment total
+            if ($freshAdj->category === 'return_refund' && $freshAdj->items->isNotEmpty()) {
+                $lineSum = round((float) $freshAdj->items->sum('line_total'), 2);
+                if (abs($lineSum - $amount) < 0.01) {
+                    $context['include_items'] = true;
+                    $context['items'] = $freshAdj->items->map(fn ($item, $idx) => [
+                        'item_id' => (string) ($item->product_id ?? $item->order_item_id ?? $item->id),
+                        'item_name' => substr((string) ($item->product_name ?: 'Product'), 0, 100),
+                        'price' => round((float) ($item->unit_price ?? 0), 2),
+                        'quantity' => max(1, (int) ($item->quantity ?? 1)),
+                        'index' => $idx + 1,
+                    ])->values()->all();
+                }
+            }
+
+            app(\App\Services\Tracking\ConversionDispatcherService::class)->enqueueOrderEvent(
+                $freshAdj->order,
+                \App\Models\ConversionDispatch::EVENT_REFUND,
+                $context
+            );
+        });
     }
 
     /**
@@ -388,7 +456,7 @@ class RefundAdjustmentService
      */
     public function createAndIssue(Order $order, array $data, ?User $actor = null, array $issueOptions = []): RefundAdjustment
     {
-        return DB::transaction(function () use ($order, $data, $actor, $issueOptions) {
+        $issued = DB::transaction(function () use ($order, $data, $actor, $issueOptions) {
             $data['submit_for_approval'] = false;
             $draft = $this->createDraft($order, $data, $actor);
 
@@ -398,6 +466,10 @@ class RefundAdjustmentService
 
             return $this->issue($draft, $actor, $issueOptions);
         });
+
+        $this->enqueueRealizedRefundIfEligible($issued);
+
+        return $issued;
     }
 
     /**

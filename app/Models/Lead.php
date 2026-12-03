@@ -22,6 +22,23 @@ class Lead extends Model
         'status',
         'notes',
         'source',
+        'acquisition_channel',
+        'utm_source',
+        'utm_medium',
+        'utm_campaign',
+        'utm_term',
+        'utm_content',
+        'fbclid',
+        'gclid',
+        'ttclid',
+        'referrer_host',
+        'landing_page',
+        'first_touch_channel',
+        'first_touch_source',
+        'first_touch_campaign',
+        'first_touch_landing_page',
+        'first_touch_at',
+        'last_touch_at',
         'user_id',
         'converted_order_id',
     ];
@@ -29,6 +46,8 @@ class Lead extends Model
     protected $casts = [
         'cart_items' => 'array',
         'total_amount' => 'decimal:2',
+        'first_touch_at' => 'datetime',
+        'last_touch_at' => 'datetime',
     ];
 
     public function user(): BelongsTo

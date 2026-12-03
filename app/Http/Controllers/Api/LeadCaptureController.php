@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Lead;
+use App\Services\OrderAttributionService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +23,7 @@ class LeadCaptureController extends Controller
             'postal_code' => 'nullable|string|max:50',
             'cart_items' => 'nullable|array',
             'total_amount' => 'nullable|numeric|min:0',
+            ...OrderAttributionService::attributionValidationRules(),
         ]);
 
         $user = $request->user('sanctum');
@@ -62,6 +64,8 @@ class LeadCaptureController extends Controller
                 ->first();
         }
 
+        $attribution = OrderAttributionService::resolveForLead($request, $validated);
+
         $leadData = [
             'name' => $validated['name'],
             'phone' => $validated['phone'],
@@ -73,6 +77,25 @@ class LeadCaptureController extends Controller
             'total_amount' => $validated['total_amount'] ?? ($lead ? $lead->total_amount : 0.00),
             'user_id' => $user ? $user->id : ($lead ? $lead->user_id : null),
             'source' => 'checkout_abandonment',
+            'acquisition_channel' => ($attribution['acquisition_channel'] !== 'direct' || !$lead)
+                ? $attribution['acquisition_channel']
+                : ($lead->acquisition_channel ?? $attribution['acquisition_channel']),
+            'utm_source' => $attribution['utm_source'] ?? ($lead?->utm_source),
+            'utm_medium' => $attribution['utm_medium'] ?? ($lead?->utm_medium),
+            'utm_campaign' => $attribution['utm_campaign'] ?? ($lead?->utm_campaign),
+            'utm_term' => $attribution['utm_term'] ?? ($lead?->utm_term),
+            'utm_content' => $attribution['utm_content'] ?? ($lead?->utm_content),
+            'fbclid' => $attribution['fbclid'] ?? ($lead?->fbclid),
+            'gclid' => $attribution['gclid'] ?? ($lead?->gclid),
+            'ttclid' => $attribution['ttclid'] ?? ($lead?->ttclid),
+            'referrer_host' => $attribution['referrer_host'] ?? ($lead?->referrer_host),
+            'landing_page' => $attribution['landing_page'] ?? ($lead?->landing_page),
+            'first_touch_channel' => $lead?->first_touch_channel ?? $attribution['first_touch_channel'],
+            'first_touch_source' => $lead?->first_touch_source ?? $attribution['first_touch_source'],
+            'first_touch_campaign' => $lead?->first_touch_campaign ?? $attribution['first_touch_campaign'],
+            'first_touch_landing_page' => $lead?->first_touch_landing_page ?? $attribution['first_touch_landing_page'],
+            'first_touch_at' => $lead?->first_touch_at ?? $attribution['first_touch_at'],
+            'last_touch_at' => $attribution['last_touch_at'] ?? ($lead?->last_touch_at),
         ];
 
         if ($lead) {

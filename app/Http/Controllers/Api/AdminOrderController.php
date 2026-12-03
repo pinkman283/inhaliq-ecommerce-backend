@@ -243,11 +243,20 @@ class AdminOrderController extends Controller
             'adjustments.approvedBy',
             'adjustments.issuedBy',
             'adjustments.reversedBy',
+            'conversionDispatches',
         ]);
 
         $order = ctype_digit($id)
             ? $query->findOrFail((int) $id)
             : $query->where('order_number', $id)->firstOrFail();
+
+        $order->makeVisible([
+            'ip_address',
+            'telemetry_session_id',
+            'ga_client_id',
+            'ga_session_id',
+            'fbp',
+        ]);
 
         return response()->json($order);
     }
@@ -604,6 +613,16 @@ class AdminOrderController extends Controller
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
+        if ($order->payment_status === 'paid' && !in_array($oldPaymentStatus, ['paid', 'partially_refunded', 'refunded'], true)) {
+            \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($order) {
+                $freshOrder = $order->fresh(['items']);
+                if ($freshOrder && $freshOrder->payment_status === 'paid') {
+                    app(\App\Services\Tracking\ConversionDispatcherService::class)
+                        ->enqueueOrderEvent($freshOrder, \App\Models\ConversionDispatch::EVENT_PURCHASE);
+                }
+            });
+        }
+
         if ($wasDirty) {
             AuditLog::log(
                 $request->user(),
@@ -771,6 +790,26 @@ class AdminOrderController extends Controller
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
+        if ($order->payment_status === 'paid' && !in_array($oldPaymentStatus, ['paid', 'partially_refunded', 'refunded'], true)) {
+            \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($order) {
+                $freshOrder = $order->fresh(['items']);
+                if ($freshOrder && $freshOrder->payment_status === 'paid') {
+                    app(\App\Services\Tracking\ConversionDispatcherService::class)
+                        ->enqueueOrderEvent($freshOrder, \App\Models\ConversionDispatch::EVENT_PURCHASE);
+                }
+            });
+        }
+
+        if ($newStatus === 'cancelled' && $oldStatus !== 'cancelled' && $order->payment_status !== 'paid') {
+            \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($order) {
+                app(\App\Services\Tracking\ConversionDispatcherService::class)->enqueueOrderEvent(
+                    $order->fresh(['items']),
+                    \App\Models\ConversionDispatch::EVENT_ORDER_CANCELLED,
+                    ['reason' => 'admin_cancelled']
+                );
+            });
+        }
+
         AuditLog::log(
             $request->user(),
             'order.status_updated',
@@ -812,8 +851,9 @@ class AdminOrderController extends Controller
             $scopedIdemKey,
             $fingerprintPayload,
             function () use ($request, $id, $validated) {
-                return DB::transaction(function () use ($request, $id, $validated) {
+                $txResult = DB::transaction(function () use ($request, $id, $validated) {
                     $order = Order::where('id', $id)->lockForUpdate()->firstOrFail();
+                    $previousPaymentStatus = (string) $order->payment_status;
 
                     if (in_array($order->order_status, ['cancelled', 'refunded'], true) || $order->payment_status === 'refunded') {
                         return response()->json([
@@ -883,12 +923,33 @@ class AdminOrderController extends Controller
                         iconType: 'dollar'
                     );
 
-                    return response()->json([
-                        'message' => "Payment of ৳{$requestedAmount} recorded successfully for Order #{$order->order_number}.",
-                        'payment' => $payment,
-                        'order' => $order->fresh(['items', 'user', 'payments', 'shipments', 'salesInvoice']),
-                    ]);
+                    return [
+                        'order_id' => $order->id,
+                        'previous_payment_status' => $previousPaymentStatus,
+                        'response' => response()->json([
+                            'message' => "Payment of ৳{$requestedAmount} recorded successfully for Order #{$order->order_number}.",
+                            'payment' => $payment,
+                            'order' => $order->fresh(['items', 'user', 'payments', 'shipments', 'salesInvoice']),
+                        ]),
+                    ];
                 });
+
+                if ($txResult instanceof \Illuminate\Http\JsonResponse) {
+                    return $txResult;
+                }
+
+                if (!in_array($txResult['previous_payment_status'], ['paid', 'partially_refunded', 'refunded'], true)) {
+                    $orderId = $txResult['order_id'];
+                    \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($orderId) {
+                        $freshOrder = Order::with('items')->find($orderId);
+                        if ($freshOrder && $freshOrder->payment_status === 'paid') {
+                            app(\App\Services\Tracking\ConversionDispatcherService::class)
+                                ->enqueueOrderEvent($freshOrder, \App\Models\ConversionDispatch::EVENT_PURCHASE);
+                        }
+                    });
+                }
+
+                return $txResult['response'];
             },
             $request->user()?->id
         );

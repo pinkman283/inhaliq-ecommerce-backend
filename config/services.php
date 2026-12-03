@@ -35,4 +35,14 @@ return [
         ],
     ],
 
+    'meta' => [
+        'graph_version' => env('META_GRAPH_API_VERSION', 'v26.0'),
+    ],
+
+    'tracking' => [
+        'queue_connection' => env('QUEUE_CONNECTION', 'database'),
+        'queue_name' => env('ANALYTICS_QUEUE_NAME', 'tracking'),
+        'max_attempts' => (int) env('ANALYTICS_MAX_ATTEMPTS', 4),
+    ],
+
 ];

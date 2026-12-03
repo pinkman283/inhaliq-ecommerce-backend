@@ -4,7 +4,11 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
+use App\Models\ConversionDispatch;
 use App\Models\Integration;
+use App\Services\Tracking\ConversionDispatcherService;
+use App\Services\Tracking\Ga4MeasurementProtocolService;
+use App\Services\Tracking\MetaConversionsApiService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
@@ -16,6 +20,32 @@ class AdminIntegrationController extends Controller
         $this->checkPermission($request, 'settings.manage');
 
         $integrations = Integration::orderBy('category')->orderBy('name')->get();
+
+        // Ensure GA4 card appears cleanly in the analytics integration catalog without mutating unseeded DBs on GET
+        if (!$integrations->contains('provider', 'ga4')) {
+            $virtualGa4 = new Integration([
+                'provider' => 'ga4',
+                'name' => 'Google Analytics 4 (GA4)',
+                'category' => 'analytics',
+                'description' => 'Direct GA4 Measurement ID (G-XXXXXXXXXX) tracking with Consent Mode v2 and ecommerce events.',
+                'icon' => 'analytics',
+                'is_enabled' => false,
+                'is_test_mode' => false,
+                'credentials' => [],
+                'settings' => [
+                    'auto_pageview' => true,
+                    'track_view_content' => true,
+                    'track_search' => true,
+                    'track_add_to_cart' => true,
+                    'track_initiate_checkout' => true,
+                    'track_add_payment_info' => true,
+                    'track_purchase' => true,
+                ],
+                'test_status' => 'untested',
+            ]);
+            $virtualGa4->id = 0;
+            $integrations->push($virtualGa4);
+        }
 
         $transformed = $integrations->map(function ($item) {
             $data = $item->toArray();
@@ -40,7 +70,7 @@ class AdminIntegrationController extends Controller
     {
         $this->checkPermission($request, 'settings.manage');
 
-        $integration = Integration::where('provider', $provider)->firstOrFail();
+        $integration = $this->findOrDefaultAnalyticsIntegration($provider);
         $data = $integration->toArray();
         $data['credentials'] = $integration->getMaskedCredentials();
 
@@ -53,7 +83,7 @@ class AdminIntegrationController extends Controller
     {
         $this->checkPermission($request, 'settings.manage');
 
-        $integration = Integration::where('provider', $provider)->firstOrFail();
+        $integration = $this->findOrCreateAnalyticsIntegration($provider);
 
         $validated = $request->validate([
             'is_enabled' => 'nullable|boolean',
@@ -151,6 +181,20 @@ class AdminIntegrationController extends Controller
                     'credentials.pixel_id' => ['Meta Pixel ID must be a 5-25 digit numeric identifier.'],
                 ]);
             }
+
+            $accessToken = $credentials['access_token'] ?? null;
+            if (is_string($accessToken) && $accessToken !== '' && !str_contains($accessToken, '•') && strlen(trim($accessToken)) < 16) {
+                throw ValidationException::withMessages([
+                    'credentials.access_token' => ['Meta Conversions API Access Token appears too short.'],
+                ]);
+            }
+
+            $testEventCode = $credentials['test_event_code'] ?? null;
+            if ($testEventCode !== null && $testEventCode !== '' && (!is_string($testEventCode) || !preg_match('/^[a-zA-Z0-9_-]{3,80}$/', trim($testEventCode)))) {
+                throw ValidationException::withMessages([
+                    'credentials.test_event_code' => ['Test Event Code must be 3-80 alphanumeric/hyphen/underscore characters.'],
+                ]);
+            }
         }
 
         if ($provider === 'google_tag_manager') {
@@ -180,14 +224,127 @@ class AdminIntegrationController extends Controller
                 ]);
             }
         }
+        if ($provider === 'ga4') {
+            $measurementId = $credentials['measurement_id'] ?? null;
+            $hasMeasurementId = $measurementId !== null && $measurementId !== '';
+            if (($isEnabled && !$hasMeasurementId) || ($hasMeasurementId && (!is_string($measurementId) || !preg_match('/^G-[A-Z0-9]{6,16}$/i', $measurementId)))) {
+                throw ValidationException::withMessages([
+                    'credentials.measurement_id' => ['GA4 Measurement ID must match format G-XXXXXXXXXX (6-16 alphanumeric characters).'],
+                ]);
+            }
+
+            $apiSecret = $credentials['api_secret'] ?? null;
+            if (is_string($apiSecret) && $apiSecret !== '' && !str_contains($apiSecret, '•') && strlen(trim($apiSecret)) < 8) {
+                throw ValidationException::withMessages([
+                    'credentials.api_secret' => ['GA4 Measurement Protocol API Secret must be at least 8 characters.'],
+                ]);
+            }
+        }
+    }
+
+    private function findOrDefaultAnalyticsIntegration(string $provider): Integration
+    {
+        $existing = Integration::where('provider', $provider)->first();
+        if ($existing) {
+            return $existing;
+        }
+        if ($provider === 'ga4') {
+            $stub = new Integration([
+                'provider' => 'ga4',
+                'name' => 'Google Analytics 4 (GA4)',
+                'category' => 'analytics',
+                'description' => 'Direct GA4 Measurement ID (G-XXXXXXXXXX) tracking with Consent Mode v2 and ecommerce events.',
+                'icon' => 'analytics',
+                'is_enabled' => false,
+                'is_test_mode' => false,
+                'credentials' => [],
+                'settings' => [
+                    'auto_pageview' => true,
+                    'track_view_content' => true,
+                    'track_search' => true,
+                    'track_add_to_cart' => true,
+                    'track_initiate_checkout' => true,
+                    'track_add_payment_info' => true,
+                    'track_purchase' => true,
+                ],
+                'test_status' => 'untested',
+            ]);
+            $stub->id = 0;
+            return $stub;
+        }
+        return Integration::where('provider', $provider)->firstOrFail();
+    }
+
+    private function findOrCreateAnalyticsIntegration(string $provider): Integration
+    {
+        $existing = Integration::where('provider', $provider)->first();
+        if ($existing) {
+            return $existing;
+        }
+        if ($provider === 'ga4') {
+            return Integration::firstOrCreate(
+                ['provider' => 'ga4'],
+                [
+                    'name' => 'Google Analytics 4 (GA4)',
+                    'category' => 'analytics',
+                    'description' => 'Direct GA4 Measurement ID (G-XXXXXXXXXX) tracking with Consent Mode v2 and ecommerce events.',
+                    'icon' => 'analytics',
+                    'is_enabled' => false,
+                    'is_test_mode' => false,
+                    'credentials' => [],
+                    'settings' => [
+                        'auto_pageview' => true,
+                        'track_view_content' => true,
+                        'track_search' => true,
+                        'track_add_to_cart' => true,
+                        'track_initiate_checkout' => true,
+                        'track_add_payment_info' => true,
+                        'track_purchase' => true,
+                    ],
+                    'test_status' => 'untested',
+                ]
+            );
+        }
+        if ($provider === 'meta_pixel') {
+            return Integration::firstOrCreate(
+                ['provider' => 'meta_pixel'],
+                [
+                    'name' => 'Meta Pixel & Conversions API',
+                    'category' => 'analytics',
+                    'description' => 'Meta browser Pixel with server-side Conversions API (CAPI) deduplication.',
+                    'icon' => 'analytics',
+                    'is_enabled' => false,
+                    'is_test_mode' => false,
+                    'credentials' => [],
+                    'settings' => [
+                        'auto_pageview' => true,
+                        'track_view_content' => true,
+                        'track_search' => true,
+                        'track_add_to_cart' => true,
+                        'track_initiate_checkout' => true,
+                        'track_add_payment_info' => true,
+                        'track_purchase' => true,
+                    ],
+                    'test_status' => 'untested',
+                ]
+            );
+        }
+        return Integration::where('provider', $provider)->firstOrFail();
     }
 
     public function toggle(Request $request, string $provider): JsonResponse
     {
         $this->checkPermission($request, 'settings.manage');
 
-        $integration = Integration::where('provider', $provider)->firstOrFail();
-        $integration->is_enabled = !$integration->is_enabled;
+        $integration = $this->findOrCreateAnalyticsIntegration($provider);
+        $nextEnabled = !$integration->is_enabled;
+        $this->validateTrackingConfiguration(
+            $provider,
+            $integration->credentials ?? [],
+            $integration->settings ?? [],
+            $nextEnabled
+        );
+        $integration->is_enabled = $nextEnabled;
         $integration->save();
 
         if ($provider === 'upstash_redis') {
@@ -212,7 +369,7 @@ class AdminIntegrationController extends Controller
     {
         $this->checkPermission($request, 'settings.manage');
 
-        $integration = Integration::where('provider', $provider)->firstOrFail();
+        $integration = $this->findOrCreateAnalyticsIntegration($provider);
 
         // Support testing entered credentials on the fly before saving
         $inputCreds = $request->input('credentials');
@@ -334,17 +491,56 @@ class AdminIntegrationController extends Controller
                 }
                 break;
 
+            case 'ga4':
+                $measurementId = trim((string) ($creds['measurement_id'] ?? ''));
+                $apiSecret = trim((string) ($creds['api_secret'] ?? ''));
+                if (empty($measurementId)) {
+                    $success = false;
+                    $message = "GA4 Measurement ID is required.";
+                } elseif (!preg_match('/^G-[A-Z0-9]{6,16}$/i', $measurementId)) {
+                    $success = false;
+                    $message = "Invalid GA4 Measurement ID format. Expected G-XXXXXXXXXX.";
+                } elseif ($apiSecret !== '') {
+                    $start = microtime(true);
+                    $probe = app(Ga4MeasurementProtocolService::class)->testConnection($creds);
+                    $latency = max(1, (int) round((microtime(true) - $start) * 1000));
+                    $success = (bool) ($probe['ok'] ?? false);
+                    if ($success) {
+                        $message = "GA4 Measurement Protocol /debug/mp/collect verified with zero validation errors ({$latency}ms).";
+                    } else {
+                        $message = "GA4 Measurement Protocol validation failed: " . ($probe['error'] ?? 'Invalid response');
+                    }
+                } else {
+                    $message = "GA4 Measurement ID {$measurementId} verified for browser tracking (add API Secret to enable Measurement Protocol server events).";
+                }
+                break;
+
             case 'meta_pixel':
                 $pixel = trim((string) ($creds['pixel_id'] ?? ''));
+                $accessToken = trim((string) ($creds['access_token'] ?? ''));
                 if (empty($pixel)) {
                     $success = false;
                     $message = "Meta Pixel ID is required.";
                 } elseif (!preg_match('/^\d{6,24}$/', $pixel)) {
                     $success = false;
                     $message = "Invalid Pixel ID. Expected numeric ID (e.g. 1806216353748383).";
+                } elseif ($accessToken !== '') {
+                    $start = microtime(true);
+                    $isTestMode = $request->has('is_test_mode')
+                        ? $request->boolean('is_test_mode')
+                        : (bool) $integration->is_test_mode;
+                    $probe = app(MetaConversionsApiService::class)->testConnection($creds, $isTestMode);
+                    $latency = max(1, (int) round((microtime(true) - $start) * 1000));
+                    $success = (bool) ($probe['ok'] ?? false);
+                    $graphVer = $probe['graph_version'] ?? config('services.meta.graph_version', 'v26.0');
+                    if ($success) {
+                        $modeLabel = ($isTestMode && !empty($creds['test_event_code'])) ? "with test_event_code" : "live graph";
+                        $message = "Meta Conversions API ({$graphVer}, {$modeLabel}) handshake verified ({$latency}ms).";
+                    } else {
+                        $message = "Meta CAPI verification failed: " . ($probe['error'] ?? 'Request failed');
+                    }
                 } else {
-                    $capiMsg = !empty($creds['access_token']) ? " + CAPI server token verified" : "";
-                    $message = "Meta Pixel ID {$pixel}{$capiMsg} ready for client tracking ({$latency}ms)";
+                    $message = "Meta Pixel ID {$pixel} valid for browser tracking (add CAPI Access Token to enable server-side Conversions API).";
                 }
                 break;
 
@@ -600,5 +796,112 @@ class AdminIntegrationController extends Controller
         $result = \App\Services\WhatsAppService::sendTextMessage((string) $phone, $msg);
 
         return response()->json($result, $result['success'] ? 200 : 422);
+    }
+
+    /**
+     * List sanitized server-side conversion dispatch diagnostics (zero PII/secrets).
+     */
+    public function conversionDispatches(Request $request): JsonResponse
+    {
+        $this->checkPermission($request, 'analytics.view', 'orders.view', 'settings.manage');
+
+        $query = ConversionDispatch::query()
+            ->with(['order:id,order_number,origin_type,payment_status,order_status,analytics_consent,marketing_consent'])
+            ->orderByDesc('id');
+
+        if ($request->filled('provider')) {
+            $query->where('provider', (string) $request->input('provider'));
+        }
+        if ($request->filled('status')) {
+            $query->where('status', (string) $request->input('status'));
+        }
+        if ($request->filled('event_name')) {
+            $query->where('event_name', (string) $request->input('event_name'));
+        }
+        if ($request->filled('order_id')) {
+            $query->where('order_id', (int) $request->input('order_id'));
+        }
+
+        $perPage = max(1, min(100, $request->integer('per_page', 25)));
+        $paginated = $query->paginate($perPage);
+
+        $summary = [
+            'total' => ConversionDispatch::count(),
+            'sent' => ConversionDispatch::where('status', ConversionDispatch::STATUS_SENT)->count(),
+            'pending' => ConversionDispatch::whereIn('status', [ConversionDispatch::STATUS_PENDING, ConversionDispatch::STATUS_PROCESSING])->count(),
+            'failed' => ConversionDispatch::where('status', ConversionDispatch::STATUS_FAILED)->count(),
+            'skipped' => ConversionDispatch::whereIn('status', [
+                ConversionDispatch::STATUS_SKIPPED_NO_CONSENT,
+                ConversionDispatch::STATUS_SKIPPED_DISABLED,
+                ConversionDispatch::STATUS_SKIPPED_MISSING_ID,
+            ])->count(),
+        ];
+
+        return response()->json([
+            'dispatches' => $paginated,
+            'summary' => $summary,
+            'runtime' => [
+                'queue_connection' => (string) config('services.tracking.queue_connection', 'database'),
+                'queue_name' => (string) config('services.tracking.queue_name', 'tracking'),
+                'meta_graph_version' => (string) config('services.meta.graph_version', 'v26.0'),
+            ],
+        ]);
+    }
+
+    /**
+     * Manually retry a non-sent conversion dispatch (strictly gated by settings.manage).
+     */
+    public function retryConversionDispatch(
+        Request $request,
+        int $id,
+        ConversionDispatcherService $dispatcher
+    ): JsonResponse {
+        $this->checkPermission($request, 'settings.manage');
+
+        $dispatch = ConversionDispatch::findOrFail($id);
+
+        try {
+            $updated = $dispatcher->manualRetry($dispatch);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        AuditLog::log(
+            $request->user(),
+            'conversion_dispatch.retried',
+            'ConversionDispatch',
+            $updated->id,
+            "Manually retried {$updated->provider} {$updated->event_name} dispatch #{$updated->id} (status: {$updated->status})."
+        );
+
+        return response()->json([
+            'message' => "Dispatch retried (status: {$updated->status}).",
+            'dispatch' => $updated->load('order:id,order_number,origin_type,payment_status,order_status,analytics_consent,marketing_consent'),
+        ]);
+    }
+
+    /**
+     * Run manual recovery sweep for stale pending or retryable failed dispatches.
+     */
+    public function recoverConversionDispatches(
+        Request $request,
+        ConversionDispatcherService $dispatcher
+    ): JsonResponse {
+        $this->checkPermission($request, 'settings.manage');
+
+        $stats = $dispatcher->recoverPendingAndRetryable(50);
+
+        AuditLog::log(
+            $request->user(),
+            'conversion_dispatch.recovered',
+            'ConversionDispatch',
+            0,
+            "Ran manual conversion recovery sweep (scanned={$stats['scanned']}, sent={$stats['sent']}, failed={$stats['failed']}, skipped={$stats['skipped']})."
+        );
+
+        return response()->json([
+            'message' => "Recovery sweep completed: scanned {$stats['scanned']}, sent {$stats['sent']}, failed {$stats['failed']}, skipped {$stats['skipped']}.",
+            'stats' => $stats,
+        ]);
     }
 }

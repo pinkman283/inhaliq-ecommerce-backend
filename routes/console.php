@@ -33,4 +33,12 @@ Artisan::command('erp:remediate-historical-inventory {--approve} {--cutover-date
     return 0;
 })->purpose('Preview or execute approved HIR-4 historical inventory layer & GL 1200 cutover remediation');
 
+Artisan::command('analytics:retry-conversions {--limit=50}', function (\App\Services\Tracking\ConversionDispatcherService $dispatcher) {
+    $limit = max(1, min(500, (int) $this->option('limit')));
+    $stats = $dispatcher->recoverPendingAndRetryable($limit);
+    $this->info("Conversion recovery: scanned={$stats['scanned']} sent={$stats['sent']} failed={$stats['failed']} skipped={$stats['skipped']}");
+    return 0;
+})->purpose('Recover stale pending or retryable failed server-side conversion dispatches');
+
 Schedule::command('erp:scan-exceptions --notify')->dailyAt('02:00');
+Schedule::command('analytics:retry-conversions')->everyFiveMinutes();

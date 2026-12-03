@@ -53,6 +53,13 @@ class OrderController extends Controller
             ->firstOrFail();
 
         if ($this->hasOrderAccess($request, $order, OrderAccessToken::SCOPE_ORDER_AND_INVOICE, $guestAccess)) {
+            $order->setAttribute(
+                'event_id',
+                $order->payment_status === 'paid'
+                    ? $order->purchaseEventId()
+                    : $order->orderPlacedEventId()
+            );
+
             return response()->json($order);
         }
 
@@ -258,12 +265,7 @@ class OrderController extends Controller
                 'claimed_coupon_id' => 'nullable|integer',
                 'use_store_credit' => 'nullable|boolean',
                 'store_credit_amount' => 'nullable|numeric|min:0',
-                'utm_source' => 'nullable|string|max:100',
-                'utm_medium' => 'nullable|string|max:100',
-                'utm_campaign' => 'nullable|string|max:100',
-                'referrer' => 'nullable|string|max:500',
-                'fbclid' => 'nullable|string|max:120',
-                'gclid' => 'nullable|string|max:120',
+                ...OrderAttributionService::attributionValidationRules(),
                 'items' => 'required|array|min:1',
                 'items.*.product_id' => 'required|exists:products,id',
                 'items.*.variant_id' => 'nullable|exists:product_variants,id',
@@ -528,6 +530,15 @@ class OrderController extends Controller
             );
             $guestAccessToken = $guestAccessData['raw_token'];
 
+            \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($result) {
+                $eventName = $result->payment_status === 'paid'
+                    ? \App\Models\ConversionDispatch::EVENT_PURCHASE
+                    : \App\Models\ConversionDispatch::EVENT_ORDER_PLACED;
+
+                app(\App\Services\Tracking\ConversionDispatcherService::class)
+                    ->enqueueOrderEvent($result, $eventName);
+            });
+
             // Post-transaction operational tasks deferred to run asynchronously after response is sent
             defer(function () use ($customerRecord, $result, $guestAccessToken) {
                 try {
@@ -569,6 +580,13 @@ class OrderController extends Controller
                     \Illuminate\Support\Facades\Log::warning("Admin order notification deferred: " . $e->getMessage());
                 }
             });
+
+            $result->setAttribute(
+                'event_id',
+                $result->payment_status === 'paid'
+                    ? $result->purchaseEventId()
+                    : $result->orderPlacedEventId()
+            );
 
             return response()->json([
                 'message' => 'Order created successfully',
@@ -714,6 +732,16 @@ class OrderController extends Controller
                 );
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::warning("Cancellation timeline deferred: " . $e->getMessage());
+            }
+
+            if ($cancelledOrder->payment_status !== 'paid') {
+                \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($cancelledOrder) {
+                    app(\App\Services\Tracking\ConversionDispatcherService::class)->enqueueOrderEvent(
+                        $cancelledOrder->fresh(['items']),
+                        \App\Models\ConversionDispatch::EVENT_ORDER_CANCELLED,
+                        ['reason' => 'customer_cancelled']
+                    );
+                });
             }
 
             return response()->json([

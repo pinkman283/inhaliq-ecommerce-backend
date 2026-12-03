@@ -25,7 +25,23 @@ class Order extends Model
         'utm_source',
         'utm_medium',
         'utm_campaign',
+        'utm_term',
+        'utm_content',
+        'fbclid',
+        'gclid',
+        'ttclid',
         'referrer_host',
+        'landing_page',
+        'first_touch_channel',
+        'first_touch_source',
+        'first_touch_medium',
+        'first_touch_campaign',
+        'first_touch_term',
+        'first_touch_content',
+        'first_touch_referrer_host',
+        'first_touch_landing_page',
+        'first_touch_at',
+        'last_touch_at',
         'pos_register_session_id',
         'cashier_user_id',
         'customer_name',
@@ -63,6 +79,15 @@ class Order extends Model
         'store_credit_amount',
         'promotion_discount_details',
         'ip_address',
+        'device_type',
+        'os',
+        'browser',
+        'telemetry_session_id',
+        'ga_client_id',
+        'ga_session_id',
+        'analytics_consent',
+        'marketing_consent',
+        'fbp',
         'shipped_at',
         'delivered_at',
     ];
@@ -73,6 +98,10 @@ class Order extends Model
         'pos_register_session_id',
         'cashier_user_id',
         'ip_address',
+        'telemetry_session_id',
+        'ga_client_id',
+        'ga_session_id',
+        'fbp',
     ];
 
     protected function casts(): array
@@ -95,8 +124,12 @@ class Order extends Model
             'cash_received' => 'float',
             'change_returned' => 'float',
             'promotion_discount_details' => 'array',
+            'analytics_consent' => 'boolean',
+            'marketing_consent' => 'boolean',
             'shipped_at' => 'datetime',
             'delivered_at' => 'datetime',
+            'first_touch_at' => 'datetime',
+            'last_touch_at' => 'datetime',
         ];
     }
 
@@ -221,6 +254,21 @@ class Order extends Model
         return $this->hasMany(RefundAdjustment::class)->orderBy('created_at', 'desc');
     }
 
+    public function conversionDispatches(): HasMany
+    {
+        return $this->hasMany(ConversionDispatch::class)->orderBy('id', 'asc');
+    }
+
+    public function purchaseEventId(): string
+    {
+        return 'purchase_' . $this->order_number;
+    }
+
+    public function orderPlacedEventId(): string
+    {
+        return 'order_placed_' . $this->order_number;
+    }
+
     /**
      * Compute total collected amount from payment ledger.
      */
@@ -327,10 +375,27 @@ class Order extends Model
             $newStatus = 'partially_paid';
         }
 
+        $previousStatus = (string) ($this->getOriginal('payment_status') ?: $this->payment_status);
+
         $this->update(['payment_status' => $newStatus]);
 
         SalesInvoice::where('order_id', $this->id)
             ->update(['payment_status_snapshot' => $newStatus]);
+
+        // Emit Purchase strictly on genuine unpaid/pending/partial -> paid transition
+        if (
+            $newStatus === 'paid'
+            && !in_array($previousStatus, ['paid', 'partially_refunded', 'refunded'], true)
+        ) {
+            $orderId = $this->id;
+            \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($orderId) {
+                $freshOrder = self::with('items')->find($orderId);
+                if ($freshOrder && $freshOrder->payment_status === 'paid') {
+                    app(\App\Services\Tracking\ConversionDispatcherService::class)
+                        ->enqueueOrderEvent($freshOrder, ConversionDispatch::EVENT_PURCHASE);
+                }
+            });
+        }
 
         return $newStatus;
     }

@@ -277,6 +277,24 @@ class SlidingWindowThrottle
                     ],
                 ];
 
+            // 7b. Storefront Page View Telemetry (IP + Session sliding window)
+            case 'telemetry-pageview':
+                $sess = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $request->input('session_id', 'anon')) ?: 'anon';
+                return [
+                    [
+                        'key' => 'telemetry_pv_ip:' . $ip,
+                        'limit' => 60,
+                        'window' => 60,
+                        'message' => 'Too many telemetry requests from this network.',
+                    ],
+                    [
+                        'key' => 'telemetry_pv_sess:' . $sess . '|' . $ip,
+                        'limit' => 30,
+                        'window' => 60,
+                        'message' => 'Telemetry rate limit reached for this session.',
+                    ],
+                ];
+
             // 8. Sensitive Admin Action
             case 'sensitive-admin-action':
                 $userId = $user ? $user->id : 'anon';

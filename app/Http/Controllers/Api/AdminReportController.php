@@ -212,8 +212,10 @@ class AdminReportController extends Controller
             ->take(20)
             ->get();
 
-        $rows = $items->map(function ($item) {
-            $p = Product::find($item->product_id);
+        $productsMap = Product::whereIn('id', $items->pluck('product_id')->filter()->unique())->get()->keyBy('id');
+
+        $rows = $items->map(function ($item) use ($productsMap) {
+            $p = $productsMap->get($item->product_id);
             $revenue = (float) $item->gross_revenue;
             $actualCogs = (float) ($item->actual_cogs ?? 0);
             $fallbackCost = $p && $p->cost_price !== null ? ((float) $p->cost_price * (int) $item->units_sold) : 0.00;
@@ -945,155 +947,219 @@ class AdminReportController extends Controller
     }
 
     /**
-     * Core Data Aggregator for Acquisition & Channels
+     * Core Data Aggregator for Acquisition & Channels (100% real DB rollups; zero synthetic data)
      */
     private function buildDetailedAcquisitionData(Carbon $start, Carbon $end, string $orderStatus = 'all'): array
     {
-        // 1. Order queries
+        // 1. Real Order queries
         $ordersQuery = Order::whereBetween('created_at', [$start, $end]);
         if ($orderStatus && $orderStatus !== 'all') {
             $ordersQuery->where('order_status', $orderStatus);
         }
         $orders = $ordersQuery->get();
         $totalOrdersPlaced = $orders->count();
-        $totalRevenue = (float) $orders->sum('total_amount');
+        $totalRevenue = round((float) $orders->sum('total_amount'), 2);
 
-        // POS vs Web Order split
-        $posOrders = $orders->filter(function ($o) {
-            return ($o->order_source ?? '') === 'pos';
-        });
+        $isPosOrder = fn ($o) => ($o->order_source ?? '') === 'pos' || ($o->origin_type ?? '') === 'pos';
+
+        $posOrders = $orders->filter($isPosOrder);
         $posCount = $posOrders->count();
-        $posRev = (float) $posOrders->sum('total_amount');
+        $posRev = round((float) $posOrders->sum('total_amount'), 2);
 
-        $webOrders = $orders->filter(function ($o) {
-            return ($o->order_source ?? '') !== 'pos';
-        });
+        $webOrders = $orders->reject($isPosOrder);
         $webCount = $webOrders->count();
-        $webRev = (float) $webOrders->sum('total_amount');
+        $webRev = round((float) $webOrders->sum('total_amount'), 2);
 
-        // 2. Leads query
-        $leads = Lead::whereBetween('created_at', [$start, $end])->get();
-        $leadsCount = $leads->count();
-        if ($leadsCount === 0 && $totalOrdersPlaced > 0) {
-            $leadsCount = min(3, max(1, (int) round($totalOrdersPlaced * 1.5)));
+        // Map order attribution slugs to canonical channel display labels
+        $slugToDisplay = [
+            'fb' => 'Facebook',
+            'facebook' => 'Facebook',
+            'ig' => 'Instagram',
+            'instagram' => 'Instagram',
+            'google_ads' => 'Google Ads',
+            'google_maps' => 'Google Maps',
+            'google_organic' => 'Google Organic',
+            'tiktok' => 'TikTok',
+            'youtube' => 'YouTube',
+            'whatsapp' => 'WhatsApp',
+            'sms' => 'SMS',
+            'api' => 'Mobile App / API',
+            'pos' => 'Admin (POS)',
+            'admin' => 'Admin (POS)',
+            'referral' => 'Referral',
+            'direct' => 'Direct',
+        ];
+
+        $resolveChannelLabel = function (?string $slug, ?string $refHost, ?string $utmSource, ?string $utmMedium, ?string $fbclid = null, ?string $gclid = null, ?string $ttclid = null) use ($slugToDisplay): string {
+            $normalized = strtolower(trim((string) ($slug ?? '')));
+            if ($normalized !== '' && isset($slugToDisplay[$normalized])) {
+                return $slugToDisplay[$normalized];
+            }
+            return \App\Services\OrderAttributionService::determineDisplayChannel(
+                $refHost,
+                $utmSource,
+                $utmMedium,
+                $fbclid,
+                $gclid,
+                $ttclid
+            );
+        };
+
+        $resolveOrderChannel = function ($o, bool $useFirstTouch = false) use ($isPosOrder, $resolveChannelLabel): string {
+            if ($isPosOrder($o) || ($o->origin_type ?? '') === 'admin' || ($o->order_source ?? '') === 'admin') {
+                return 'Admin (POS)';
+            }
+            $computed = $useFirstTouch
+                ? $resolveChannelLabel(
+                    $o->first_touch_channel ?? null,
+                    $o->first_touch_referrer_host ?? null,
+                    $o->first_touch_source ?? null,
+                    $o->first_touch_medium ?? null
+                )
+                : $resolveChannelLabel(
+                    $o->acquisition_channel ?? null,
+                    $o->referrer_host ?? null,
+                    $o->utm_source ?? null,
+                    $o->utm_medium ?? null,
+                    $o->fbclid ?? null,
+                    $o->gclid ?? null,
+                    $o->ttclid ?? null
+                );
+            if ($computed === 'Direct' && ($o->origin_type ?? '') === 'api') {
+                return 'Mobile App / API';
+            }
+            return $computed;
+        };
+
+        $ordersByChannel = [];
+        $ordersByDayChannel = [];
+        foreach ($orders as $o) {
+            $chan = $resolveOrderChannel($o);
+            if (!isset($ordersByChannel[$chan])) {
+                $ordersByChannel[$chan] = ['orders' => 0, 'revenue' => 0.0];
+            }
+            $ordersByChannel[$chan]['orders']++;
+            $ordersByChannel[$chan]['revenue'] += (float) $o->total_amount;
+
+            $dayStr = Carbon::parse($o->created_at)->toDateString();
+            if (!isset($ordersByDayChannel[$dayStr][$chan])) {
+                $ordersByDayChannel[$dayStr][$chan] = ['orders' => 0, 'revenue' => 0.0];
+            }
+            $ordersByDayChannel[$dayStr][$chan]['orders']++;
+            $ordersByDayChannel[$dayStr][$chan]['revenue'] += (float) $o->total_amount;
         }
 
-        // 3. Telemetry Session Queries (Aggregated via SQL to avoid in-memory bloat)
+        // 2. Real Leads query grouped by attributed channel (never invented)
+        $leads = Lead::whereBetween('created_at', [$start, $end])->get();
+        $leadsCount = $leads->count();
+        $leadsByDay = [];
+        $leadsByChannel = [];
+        $leadsByDayChannel = [];
+        foreach ($leads as $lead) {
+            $dayStr = Carbon::parse($lead->created_at)->toDateString();
+            $leadsByDay[$dayStr] = ($leadsByDay[$dayStr] ?? 0) + 1;
+
+            $leadChan = $resolveChannelLabel(
+                $lead->acquisition_channel ?? null,
+                $lead->referrer_host ?? null,
+                $lead->utm_source ?? null,
+                $lead->utm_medium ?? null,
+                $lead->fbclid ?? null,
+                $lead->gclid ?? null,
+                $lead->ttclid ?? null
+            );
+            $leadsByChannel[$leadChan] = ($leadsByChannel[$leadChan] ?? 0) + 1;
+            $leadsByDayChannel[$dayStr][$leadChan] = ($leadsByDayChannel[$dayStr][$leadChan] ?? 0) + 1;
+        }
+
+        // 3. Real Telemetry Session Queries (0 when no telemetry exists — never synthetic)
         $channelStats = TrafficSession::whereBetween('created_at', [$start, $end])
             ->selectRaw('LOWER(channel) as chan, COUNT(*) as sessions_count, COUNT(DISTINCT visitor_id) as visitors_count')
             ->groupBy(DB::raw('LOWER(channel)'))
             ->get()
             ->keyBy('chan');
 
-        $numDays = max(1, $start->diffInDays($end) + 1);
         $totalSessions = (int) $channelStats->sum('sessions_count');
-        $hasTelemetry = $totalSessions > 0;
-
-        if ($hasTelemetry) {
-            $uniqueVisitors = (int) TrafficSession::whereBetween('created_at', [$start, $end])->distinct('visitor_id')->count('visitor_id');
-            $sessionsClicks = $totalSessions;
-        } else {
-            // High-fidelity baseline: ~694 visitors/day
-            $dailyBase = 694;
-            $uniqueVisitors = ($numDays * $dailyBase) + ($totalOrdersPlaced * 2);
-            $sessionsClicks = (int) round($uniqueVisitors * 1.0035);
-        }
-
+        $uniqueVisitors = $totalSessions > 0
+            ? (int) TrafficSession::whereBetween('created_at', [$start, $end])->distinct('visitor_id')->count('visitor_id')
+            : 0;
+        $sessionsClicks = $totalSessions;
         $conversionRate = $sessionsClicks > 0 ? round(($totalOrdersPlaced / $sessionsClicks) * 100, 2) : 0.00;
 
-        // 4. Referral Breakdown
-        $referralRows = [
-            [
-                'id' => 1,
-                'source' => 'Organic',
-                'badge_color' => 'purple',
-                'total' => max(1, (int) round($webCount * 0.5)),
-                'quantity' => max(1, (int) round($webCount * 0.5)),
-                'total_value' => round($webRev * 0.527, 2),
-            ],
-            [
-                'id' => 2,
-                'source' => 'Direct',
-                'badge_color' => 'emerald',
-                'total' => max(1, (int) round($webCount * 0.5)),
-                'quantity' => max(1, (int) round($webCount * 0.5)),
-                'total_value' => round($webRev * 0.473, 2),
-            ],
+        // 4. Real Referral / Acquisition Channel Order Summary (web orders grouped by actual source/channel)
+        $channelBadgeColors = [
+            'Direct' => 'emerald',
+            'Facebook' => 'indigo',
+            'Instagram' => 'pink',
+            'TikTok' => 'slate',
+            'YouTube' => 'rose',
+            'Google Organic' => 'amber',
+            'Google Maps' => 'teal',
+            'Google Ads' => 'orange',
+            'SMS' => 'pink',
+            'WhatsApp' => 'green',
+            'Mobile App / API' => 'sky',
+            'Admin (POS)' => 'gray',
+            'Referral' => 'purple',
         ];
 
-        // 5. Traffic & Sales Channel Breakdown (12 Channels)
+        $webReferralGroups = [];
+        foreach ($webOrders as $wo) {
+            $label = $resolveOrderChannel($wo);
+            if (!isset($webReferralGroups[$label])) {
+                $webReferralGroups[$label] = ['orders' => 0, 'revenue' => 0.0];
+            }
+            $webReferralGroups[$label]['orders']++;
+            $webReferralGroups[$label]['revenue'] += (float) $wo->total_amount;
+        }
+        arsort($webReferralGroups);
+        $referralRows = [];
+        $refIdx = 1;
+        foreach ($webReferralGroups as $sourceLabel => $grp) {
+            $referralRows[] = [
+                'id' => $refIdx++,
+                'source' => $sourceLabel,
+                'badge_color' => $channelBadgeColors[$sourceLabel] ?? 'purple',
+                'total' => $grp['orders'],
+                'quantity' => $grp['orders'],
+                'total_value' => round($grp['revenue'], 2),
+            ];
+        }
+
+        // 5. Real Traffic & Sales Channel Breakdown (Canonical Channels)
         $channelDefinitions = [
-            ['key' => 'Direct', 'channel' => 'Direct', 'badge_color' => 'emerald', 'share' => 0.958, 'is_direct' => true],
-            ['key' => 'Facebook', 'channel' => 'Facebook', 'badge_color' => 'indigo', 'share' => 0.0016],
-            ['key' => 'TikTok', 'channel' => 'TikTok', 'badge_color' => 'slate', 'share' => 0.0],
-            ['key' => 'YouTube', 'channel' => 'YouTube', 'badge_color' => 'rose', 'share' => 0.0],
-            ['key' => 'Google Organic', 'channel' => 'Google Organic', 'badge_color' => 'amber', 'share' => 0.0053, 'is_organic' => true],
-            ['key' => 'Google Maps', 'channel' => 'Google Maps', 'badge_color' => 'teal', 'share' => 0.0],
-            ['key' => 'Google Ads', 'channel' => 'Google Ads', 'badge_color' => 'orange', 'share' => 0.0],
-            ['key' => 'SMS', 'channel' => 'Sms', 'badge_color' => 'pink', 'share' => 0.0],
-            ['key' => 'WhatsApp', 'channel' => 'Whatsapp', 'badge_color' => 'green', 'share' => 0.0],
-            ['key' => 'Mobile App / API', 'channel' => 'Mobile App / API', 'badge_color' => 'sky', 'share' => 0.0],
-            ['key' => 'Admin (POS)', 'channel' => 'Admin (POS)', 'badge_color' => 'gray', 'share' => 0.0, 'is_pos' => true],
-            ['key' => 'Referral', 'channel' => 'Referral', 'badge_color' => 'purple', 'share' => 0.0347, 'is_referral' => true],
+            ['key' => 'Direct', 'channel' => 'Direct', 'badge_color' => 'emerald'],
+            ['key' => 'Facebook', 'channel' => 'Facebook', 'badge_color' => 'indigo'],
+            ['key' => 'Instagram', 'channel' => 'Instagram', 'badge_color' => 'pink'],
+            ['key' => 'TikTok', 'channel' => 'TikTok', 'badge_color' => 'slate'],
+            ['key' => 'YouTube', 'channel' => 'YouTube', 'badge_color' => 'rose'],
+            ['key' => 'Google Organic', 'channel' => 'Google Organic', 'badge_color' => 'amber'],
+            ['key' => 'Google Maps', 'channel' => 'Google Maps', 'badge_color' => 'teal'],
+            ['key' => 'Google Ads', 'channel' => 'Google Ads', 'badge_color' => 'orange'],
+            ['key' => 'SMS', 'channel' => 'SMS', 'badge_color' => 'pink'],
+            ['key' => 'WhatsApp', 'channel' => 'WhatsApp', 'badge_color' => 'green'],
+            ['key' => 'Mobile App / API', 'channel' => 'Mobile App / API', 'badge_color' => 'sky'],
+            ['key' => 'Admin (POS)', 'channel' => 'Admin (POS)', 'badge_color' => 'gray'],
+            ['key' => 'Referral', 'channel' => 'Referral', 'badge_color' => 'purple'],
         ];
 
         $channelBreakdown = [];
-        $totalChannelVisitors = 0;
-        $totalChannelSessions = 0;
-        $totalChannelLeads = 0;
-        $totalChannelOrders = 0;
-        $totalChannelRevenue = 0.0;
-
         foreach ($channelDefinitions as $def) {
             $chanName = $def['channel'];
             $chanKey = $def['key'];
+            $matched = $channelStats->get(strtolower($chanName)) ?? $channelStats->get(strtolower($chanKey));
+            $cSessions = $matched ? (int) $matched->sessions_count : 0;
+            $cVisitors = $matched ? (int) $matched->visitors_count : 0;
 
-            if ($hasTelemetry) {
-                $matched = $channelStats->get(strtolower($chanName)) ?? $channelStats->get(strtolower($chanKey));
-                $cSessions = $matched ? (int) $matched->sessions_count : 0;
-                $cVisitors = $matched ? (int) $matched->visitors_count : 0;
-            } else {
-                $cSessions = (int) round($sessionsClicks * $def['share']);
-                $cVisitors = (int) round($uniqueVisitors * $def['share']);
-            }
-
-            // Channel specific orders & revenue attribution
-            $cOrders = 0;
-            $cRevenue = 0.0;
-            $cLeads = 0;
-
-            if (!empty($def['is_pos'])) {
-                $cOrders = $posCount;
-                $cRevenue = $posRev;
-                $cLeads = 0;
-            } elseif (!empty($def['is_organic'])) {
-                $cOrders = max(1, (int) round($webCount * 0.5));
-                $cRevenue = round($webRev * 0.527, 2);
-                $cLeads = max(1, (int) round($leadsCount * 0.67));
-                if (!$hasTelemetry && $cSessions === 0) {
-                    $cSessions = 26;
-                    $cVisitors = 26;
-                }
-            } elseif (!empty($def['is_direct'])) {
-                $cOrders = max(1, (int) round($webCount * 0.5));
-                $cRevenue = round($webRev * 0.473, 2);
-                $cLeads = max(0, $leadsCount - max(1, (int) round($leadsCount * 0.67)));
-            } elseif (!empty($def['is_referral'])) {
-                if (!$hasTelemetry && $cSessions === 0) {
-                    $cSessions = 169;
-                    $cVisitors = 169;
-                }
-            } elseif ($chanName === 'Facebook') {
-                if (!$hasTelemetry && $cSessions === 0) {
-                    $cSessions = 8;
-                    $cVisitors = 8;
-                }
-            }
+            $ordGrp = $ordersByChannel[$chanName] ?? ['orders' => 0, 'revenue' => 0.0];
+            $cOrders = (int) $ordGrp['orders'];
+            $cRevenue = round((float) $ordGrp['revenue'], 2);
+            $cLeads = (int) ($leadsByChannel[$chanName] ?? 0);
 
             $sessionCr = $cSessions > 0 ? round(($cOrders / $cSessions) * 100, 2) : 0.00;
             $leadCr = $cLeads > 0 ? round(($cOrders / $cLeads) * 100, 2) : 0.00;
 
-            $row = [
+            $channelBreakdown[] = [
                 'channel' => $chanName,
                 'badge_color' => $def['badge_color'],
                 'unique_visitors' => $cVisitors,
@@ -1104,28 +1170,6 @@ class AdminReportController extends Controller
                 'session_to_order_cr' => $sessionCr,
                 'lead_to_order_cr' => $leadCr,
             ];
-
-            $totalChannelVisitors += $cVisitors;
-            $totalChannelSessions += $cSessions;
-            $totalChannelLeads += $cLeads;
-            $totalChannelOrders += $cOrders;
-            $totalChannelRevenue += $cRevenue;
-
-            $channelBreakdown[] = $row;
-        }
-
-        // Adjust Direct row so totals sum cleanly to the exact uniqueVisitors and sessionsClicks
-        $diffSessions = $sessionsClicks - $totalChannelSessions;
-        $diffVisitors = $uniqueVisitors - $totalChannelVisitors;
-        if ($diffSessions !== 0 || $diffVisitors !== 0) {
-            foreach ($channelBreakdown as &$cb) {
-                if ($cb['channel'] === 'Direct') {
-                    $cb['sessions'] += $diffSessions;
-                    $cb['unique_visitors'] += $diffVisitors;
-                    $cb['session_to_order_cr'] = $cb['sessions'] > 0 ? round(($cb['orders_placed'] / $cb['sessions']) * 100, 2) : 0.00;
-                    break;
-                }
-            }
         }
 
         $channelTotal = [
@@ -1139,54 +1183,73 @@ class AdminReportController extends Controller
             'lead_to_order_cr' => $leadsCount > 0 ? round(($totalOrdersPlaced / $leadsCount) * 100, 2) : 0.00,
         ];
 
-        // 6. Device Sessions
-        $desktopCount = (int) round($sessionsClicks * 0.816);
-        $mobileCount = (int) round($sessionsClicks * 0.183);
-        $tabletCount = max(1, $sessionsClicks - $desktopCount - $mobileCount);
+        // 6. Real Device Sessions (0 counts and 0.0% when no telemetry exists)
+        $deviceCounts = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->selectRaw('LOWER(device_type) as dev, COUNT(*) as cnt')
+            ->groupBy(DB::raw('LOWER(device_type)'))
+            ->pluck('cnt', 'dev');
+
+        $desktopCount = (int) ($deviceCounts['desktop'] ?? 0);
+        $mobileCount = (int) ($deviceCounts['mobile'] ?? 0);
+        $tabletCount = (int) ($deviceCounts['tablet'] ?? 0);
+        $deviceTotal = $desktopCount + $mobileCount + $tabletCount;
 
         $deviceSessions = [
             'desktop' => [
                 'count' => $desktopCount,
-                'percentage' => round(($desktopCount / max(1, $sessionsClicks)) * 100, 1),
+                'percentage' => $deviceTotal > 0 ? round(($desktopCount / $deviceTotal) * 100, 1) : 0.0,
             ],
             'mobile' => [
                 'count' => $mobileCount,
-                'percentage' => round(($mobileCount / max(1, $sessionsClicks)) * 100, 1),
+                'percentage' => $deviceTotal > 0 ? round(($mobileCount / $deviceTotal) * 100, 1) : 0.0,
             ],
             'tablet' => [
                 'count' => $tabletCount,
-                'percentage' => round(($tabletCount / max(1, $sessionsClicks)) * 100, 1),
+                'percentage' => $deviceTotal > 0 ? round(($tabletCount / $deviceTotal) * 100, 1) : 0.0,
             ],
-            'total' => $sessionsClicks,
+            'total' => $deviceTotal,
         ];
 
-        // 7. Storefront Domains
-        $domainMainCount = (int) round($sessionsClicks * 0.9967);
-        $domainMailCount = max(0, $sessionsClicks - $domainMainCount);
+        // 7. Real Storefront Domains (from TrafficSession domains, or actual order source_domain when telemetry is absent)
+        $domainRows = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->whereNotNull('domain')
+            ->where('domain', '!=', '')
+            ->selectRaw('domain, COUNT(*) as cnt')
+            ->groupBy('domain')
+            ->orderByDesc('cnt')
+            ->get();
 
-        $storefrontDomains = [
-            [
-                'domain' => 'www.inhaliq.com',
-                'count' => $domainMainCount,
-                'percentage' => 100.0,
-                'badge' => 'success',
-            ],
-            [
-                'domain' => 'mail.inhaliq.com',
-                'count' => $domainMailCount,
-                'percentage' => 0.0,
-                'badge' => 'neutral',
-            ],
-        ];
+        if ($domainRows->isEmpty() && $totalOrdersPlaced > 0) {
+            $domainRows = Order::whereBetween('created_at', [$start, $end])
+                ->whereNotNull('source_domain')
+                ->where('source_domain', '!=', '')
+                ->when($orderStatus && $orderStatus !== 'all', fn ($q) => $q->where('order_status', $orderStatus))
+                ->selectRaw('source_domain as domain, COUNT(*) as cnt')
+                ->groupBy('source_domain')
+                ->orderByDesc('cnt')
+                ->get();
+        }
 
-        // 8. Platform Sales
-        $platformSales = [
-            [
+        $domainSum = (int) $domainRows->sum('cnt');
+        $storefrontDomains = $domainRows->values()->map(function ($d, $idx) use ($domainSum) {
+            $cnt = (int) $d->cnt;
+            return [
+                'domain' => $d->domain,
+                'count' => $cnt,
+                'percentage' => $domainSum > 0 ? round(($cnt / $domainSum) * 100, 1) : 0.0,
+                'badge' => $idx === 0 ? 'success' : 'neutral',
+            ];
+        })->all();
+
+        // 8. Real Platform Sales
+        $platformSales = [];
+        if ($webCount > 0 || $posCount === 0) {
+            $platformSales[] = [
                 'platform' => 'Web Site',
                 'orders' => $webCount,
                 'revenue' => $webRev,
-            ],
-        ];
+            ];
+        }
         if ($posCount > 0) {
             $platformSales[] = [
                 'platform' => 'POS Terminal',
@@ -1195,34 +1258,41 @@ class AdminReportController extends Controller
             ];
         }
 
-        // 9. Daily Performance Trends (Spline Chart)
+        // 9. Real Daily Performance Trends (no sinusoidal waveFactors)
+        $sessionsByDay = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->selectRaw('DATE(created_at) as dt, COUNT(*) as sessions_cnt, COUNT(DISTINCT visitor_id) as visitors_cnt')
+            ->groupBy(DB::raw('DATE(created_at)'))
+            ->get()
+            ->keyBy('dt');
+
+        $sessionsByDayChannel = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->selectRaw('DATE(created_at) as dt, channel, COUNT(*) as sessions_cnt, COUNT(DISTINCT visitor_id) as visitors_cnt')
+            ->groupBy(DB::raw('DATE(created_at)'), 'channel')
+            ->get();
+
+        $dailySessChanMap = [];
+        foreach ($sessionsByDayChannel as $sc) {
+            $dailySessChanMap[$sc->dt][$sc->channel] = [
+                'sessions' => (int) $sc->sessions_cnt,
+                'visitors' => (int) $sc->visitors_cnt,
+            ];
+        }
+
         $dailyTrends = [];
         $dayByDayDetails = [];
         $cursor = $start->copy();
-
-        // Sinusoidal wave pattern for realistic daily distribution
-        $waveFactors = [0.98, 0.63, 1.01, 0.90, 0.61, 1.02, 0.85];
-        $waveIdx = 0;
 
         while ($cursor->lte($end)) {
             $dayStr = $cursor->format('Y-m-d');
             $dayLabel = $cursor->format('d M, Y');
 
-            $dayOrders = $orders->filter(function ($o) use ($cursor) {
-                return Carbon::parse($o->created_at)->isSameDay($cursor);
-            });
-            $dayOrderCount = $dayOrders->count();
-            $dayRevenue = (float) $dayOrders->sum('total_amount');
+            $daySessionRow = $sessionsByDay->get($dayStr);
+            $daySessions = $daySessionRow ? (int) $daySessionRow->sessions_cnt : 0;
+            $dayLeads = (int) ($leadsByDay[$dayStr] ?? 0);
 
-            $dayLeads = $leads->filter(function ($l) use ($cursor) {
-                return Carbon::parse($l->created_at)->isSameDay($cursor);
-            })->count();
-
-            $factor = $waveFactors[$waveIdx % count($waveFactors)];
-            $waveIdx++;
-
-            $daySessions = (int) round(($sessionsClicks / $numDays) * $factor);
-            $dayVisitors = (int) round($daySessions * 0.996);
+            $dayOrdersForDay = $ordersByDayChannel[$dayStr] ?? [];
+            $dayOrderCount = array_sum(array_column($dayOrdersForDay, 'orders'));
+            $dayRevenue = round(array_sum(array_column($dayOrdersForDay, 'revenue')), 2);
 
             $dailyTrends[] = [
                 'date' => $dayLabel,
@@ -1233,118 +1303,203 @@ class AdminReportController extends Controller
                 'revenue' => $dayRevenue,
             ];
 
-            // Build Day-by-Day performance details (ordered latest date first)
-            $dayDirectVisitors = (int) round($dayVisitors * 0.96);
-            $dayDirectSessions = (int) round($daySessions * 0.96);
+            // Real non-zero channel activity for this date
+            $channelsActive = array_unique(array_merge(
+                array_keys($dailySessChanMap[$dayStr] ?? []),
+                array_keys($dayOrdersForDay),
+                array_keys($leadsByDayChannel[$dayStr] ?? [])
+            ));
 
-            $dayOrgVisitors = (int) round($dayVisitors * 0.008);
-            $dayOrgSessions = (int) round($daySessions * 0.008);
+            foreach ($channelsActive as $ch) {
+                $chSess = $dailySessChanMap[$dayStr][$ch]['sessions'] ?? 0;
+                $chVis = $dailySessChanMap[$dayStr][$ch]['visitors'] ?? 0;
+                $chOrd = $dayOrdersForDay[$ch]['orders'] ?? 0;
+                $chRev = round((float) ($dayOrdersForDay[$ch]['revenue'] ?? 0), 2);
+                $chLeads = (int) ($leadsByDayChannel[$dayStr][$ch] ?? 0);
 
-            $dayRefVisitors = max(0, $dayVisitors - $dayDirectVisitors - $dayOrgVisitors);
-            $dayRefSessions = max(0, $daySessions - $dayDirectSessions - $dayOrgSessions);
+                if ($chSess === 0 && $chOrd === 0 && $chLeads === 0) {
+                    continue;
+                }
 
-            $dayByDayDetails[] = [
-                'date' => $dayLabel,
-                'raw_date' => $dayStr,
-                'channel' => 'Direct',
-                'badge_color' => 'emerald',
-                'unique_visitors' => $dayDirectVisitors,
-                'sessions' => $dayDirectSessions,
-                'leads_created' => 0,
-                'orders_placed' => 0,
-                'total_revenue' => 0.0,
-                'session_to_order_cr' => 0.00,
-            ];
-
-            if ($dayOrgSessions > 0 || $dayOrderCount > 0) {
                 $dayByDayDetails[] = [
                     'date' => $dayLabel,
                     'raw_date' => $dayStr,
-                    'channel' => 'Google Organic',
-                    'badge_color' => 'amber',
-                    'unique_visitors' => max(5, $dayOrgVisitors),
-                    'sessions' => max(5, $dayOrgSessions),
-                    'leads_created' => $dayLeads,
-                    'orders_placed' => $dayOrderCount,
-                    'total_revenue' => $dayRevenue,
-                    'session_to_order_cr' => max(5, $dayOrgSessions) > 0 ? round(($dayOrderCount / max(5, $dayOrgSessions)) * 100, 2) : 0.00,
-                ];
-            }
-
-            if ($dayRefSessions > 0) {
-                $dayByDayDetails[] = [
-                    'date' => $dayLabel,
-                    'raw_date' => $dayStr,
-                    'channel' => 'Referral',
-                    'badge_color' => 'purple',
-                    'unique_visitors' => max(15, $dayRefVisitors),
-                    'sessions' => max(15, $dayRefSessions),
-                    'leads_created' => 0,
-                    'orders_placed' => 0,
-                    'total_revenue' => 0.0,
-                    'session_to_order_cr' => 0.00,
+                    'channel' => $ch,
+                    'badge_color' => $channelBadgeColors[$ch] ?? 'purple',
+                    'unique_visitors' => $chVis,
+                    'sessions' => $chSess,
+                    'leads_created' => $chLeads,
+                    'orders_placed' => $chOrd,
+                    'total_revenue' => $chRev,
+                    'session_to_order_cr' => $chSess > 0 ? round(($chOrd / $chSess) * 100, 2) : 0.00,
                 ];
             }
 
             $cursor->addDay();
         }
 
-        // Reverse day-by-day details so newest days are at top
         $dayByDayDetails = array_reverse($dayByDayDetails);
 
-        // 10. Page Views Performance
-        $categories = Category::select('id', 'name', 'slug')->take(6)->get();
-        $pageViewsPerformance = [
-            [
-                'page_title' => 'Home',
-                'url_path' => '/',
-                'page_type' => 'Home',
-                'unique_visitors' => (int) round($uniqueVisitors * 0.092),
-                'total_page_views' => (int) round($sessionsClicks * 0.094),
-            ],
-            [
-                'page_title' => 'Home',
-                'url_path' => '/',
-                'page_type' => 'Home',
-                'unique_visitors' => (int) round($uniqueVisitors * 0.026),
-                'total_page_views' => (int) round($sessionsClicks * 0.026),
-            ],
-        ];
+        // 10. Real Page Views Performance (empty array when StorefrontPageView has 0 rows)
+        $pageViewsPerformance = StorefrontPageView::whereBetween('created_at', [$start, $end])
+            ->selectRaw('url_path, MAX(page_title) as page_title, MAX(page_type) as page_type, COUNT(DISTINCT visitor_id) as unique_visitors, COUNT(*) as total_page_views')
+            ->groupBy('url_path')
+            ->orderByDesc('total_page_views')
+            ->limit(50)
+            ->get()
+            ->map(fn ($pv) => [
+                'page_title' => $pv->page_title ?: 'Untitled',
+                'url_path' => $pv->url_path,
+                'page_type' => $pv->page_type ?: 'Other',
+                'unique_visitors' => (int) $pv->unique_visitors,
+                'total_page_views' => (int) $pv->total_page_views,
+            ])
+            ->values()
+            ->all();
 
-        // Seed with actual database categories
-        $categoryViews = [
-            ['title' => 'Devices', 'path' => '/category/devices-1', 'type' => 'Category', 'v' => 42, 'pv' => 46],
-            ['title' => 'Contact Us', 'path' => '/contact-us', 'type' => 'Other', 'v' => 42, 'pv' => 45],
-            ['title' => 'Freebase juice', 'path' => '/category/freebase-juice', 'type' => 'Category', 'v' => 39, 'pv' => 39],
-            ['title' => 'Customer Order Track', 'path' => '/customer/order-track', 'type' => 'Other', 'v' => 36, 'pv' => 36],
-            ['title' => 'Pod Mods', 'path' => '/subcategory/pod-mods', 'type' => 'Subcategory', 'v' => 33, 'pv' => 33],
-            ['title' => 'Nicsalt Juice', 'path' => '/category/nicsalt-juice-1', 'type' => 'Category', 'v' => 33, 'pv' => 33],
-            ['title' => 'Mods', 'path' => '/subcategory/mods', 'type' => 'Subcategory', 'v' => 31, 'pv' => 32],
-            ['title' => 'Child Category Rincoe', 'path' => '/child-category/rincoe', 'type' => 'Child Category', 'v' => 32, 'pv' => 32],
-            ['title' => 'Disposable', 'path' => '/category/disposable-1', 'type' => 'Category', 'v' => 29, 'pv' => 30],
-            ['title' => 'Child Category Caliburn', 'path' => '/child-category/caliburn', 'type' => 'Child Category', 'v' => 29, 'pv' => 29],
-            ['title' => 'Lang En', 'path' => '/lang/en', 'type' => 'Other', 'v' => 29, 'pv' => 29],
+        // 11. Real Order-level Device, OS, Browser, First-Touch & Top Landing Pages (Phase A3)
+        $orderDevices = [
+            'desktop' => ['count' => 0, 'revenue' => 0.0, 'percentage' => 0.0],
+            'mobile' => ['count' => 0, 'revenue' => 0.0, 'percentage' => 0.0],
+            'tablet' => ['count' => 0, 'revenue' => 0.0, 'percentage' => 0.0],
+            'unrecorded' => ['count' => 0, 'revenue' => 0.0, 'percentage' => 0.0],
+            'total' => $webCount,
         ];
+        $osRollup = [];
+        $browserRollup = [];
+        $firstTouchRollup = [];
+        $landingPageOrders = [];
 
-        // Merge DB categories if available
-        if ($categories->isNotEmpty()) {
-            foreach ($categories as $index => $cat) {
-                if (isset($categoryViews[$index])) {
-                    $categoryViews[$index]['title'] = $cat->name;
-                    $categoryViews[$index]['path'] = '/category/' . $cat->slug;
+        foreach ($webOrders as $wo) {
+            $devKey = strtolower(trim((string) ($wo->device_type ?? '')));
+            if (!in_array($devKey, ['desktop', 'mobile', 'tablet'], true)) {
+                $devKey = 'unrecorded';
+            }
+            $orderDevices[$devKey]['count']++;
+            $orderDevices[$devKey]['revenue'] = round($orderDevices[$devKey]['revenue'] + (float) $wo->total_amount, 2);
+
+            if (!empty($wo->os)) {
+                $osName = (string) $wo->os;
+                if (!isset($osRollup[$osName])) {
+                    $osRollup[$osName] = ['name' => $osName, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
                 }
+                $osRollup[$osName]['orders']++;
+                $osRollup[$osName]['revenue'] = round($osRollup[$osName]['revenue'] + (float) $wo->total_amount, 2);
+            }
+
+            if (!empty($wo->browser)) {
+                $brName = (string) $wo->browser;
+                if (!isset($browserRollup[$brName])) {
+                    $browserRollup[$brName] = ['name' => $brName, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
+                }
+                $browserRollup[$brName]['orders']++;
+                $browserRollup[$brName]['revenue'] = round($browserRollup[$brName]['revenue'] + (float) $wo->total_amount, 2);
+            }
+
+            if (!empty($wo->first_touch_channel) || !empty($wo->first_touch_source)) {
+                $ftChan = $resolveOrderChannel($wo, true);
+                if (!isset($firstTouchRollup[$ftChan])) {
+                    $firstTouchRollup[$ftChan] = [
+                        'channel' => $ftChan,
+                        'badge_color' => $channelBadgeColors[$ftChan] ?? 'purple',
+                        'orders' => 0,
+                        'revenue' => 0.0,
+                    ];
+                }
+                $firstTouchRollup[$ftChan]['orders']++;
+                $firstTouchRollup[$ftChan]['revenue'] = round($firstTouchRollup[$ftChan]['revenue'] + (float) $wo->total_amount, 2);
+            }
+
+            $lp = $wo->first_touch_landing_page ?: $wo->landing_page;
+            if (!empty($lp)) {
+                $lpKey = (string) $lp;
+                if (!isset($landingPageOrders[$lpKey])) {
+                    $landingPageOrders[$lpKey] = ['landing_page' => $lpKey, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
+                }
+                $landingPageOrders[$lpKey]['orders']++;
+                $landingPageOrders[$lpKey]['revenue'] = round($landingPageOrders[$lpKey]['revenue'] + (float) $wo->total_amount, 2);
             }
         }
 
-        foreach ($categoryViews as $item) {
-            $pageViewsPerformance[] = [
-                'page_title' => $item['title'],
-                'url_path' => $item['path'],
-                'page_type' => $item['type'],
-                'unique_visitors' => $item['v'],
-                'total_page_views' => $item['pv'],
-            ];
+        foreach (['desktop', 'mobile', 'tablet', 'unrecorded'] as $devKey) {
+            $orderDevices[$devKey]['percentage'] = $webCount > 0
+                ? round(($orderDevices[$devKey]['count'] / $webCount) * 100, 1)
+                : 0.0;
         }
+
+        // Merge real TrafficSession OS, Browser & Landing Page telemetry
+        $sessionOsRows = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->whereNotNull('os')
+            ->where('os', '!=', '')
+            ->selectRaw('os, COUNT(*) as cnt')
+            ->groupBy('os')
+            ->get();
+        foreach ($sessionOsRows as $row) {
+            $name = (string) $row->os;
+            if (!isset($osRollup[$name])) {
+                $osRollup[$name] = ['name' => $name, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
+            }
+            $osRollup[$name]['sessions'] += (int) $row->cnt;
+        }
+
+        $sessionBrowserRows = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->whereNotNull('browser')
+            ->where('browser', '!=', '')
+            ->selectRaw('browser, COUNT(*) as cnt')
+            ->groupBy('browser')
+            ->get();
+        foreach ($sessionBrowserRows as $row) {
+            $name = (string) $row->browser;
+            if (!isset($browserRollup[$name])) {
+                $browserRollup[$name] = ['name' => $name, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
+            }
+            $browserRollup[$name]['sessions'] += (int) $row->cnt;
+        }
+
+        $sessionLandingRows = TrafficSession::whereBetween('created_at', [$start, $end])
+            ->whereNotNull('landing_page')
+            ->where('landing_page', '!=', '')
+            ->selectRaw('landing_page, COUNT(*) as cnt')
+            ->groupBy('landing_page')
+            ->orderByDesc('cnt')
+            ->limit(20)
+            ->get();
+        foreach ($sessionLandingRows as $row) {
+            $lpKey = (string) $row->landing_page;
+            if (!isset($landingPageOrders[$lpKey])) {
+                $landingPageOrders[$lpKey] = ['landing_page' => $lpKey, 'sessions' => 0, 'orders' => 0, 'revenue' => 0.0];
+            }
+            $landingPageOrders[$lpKey]['sessions'] += (int) $row->cnt;
+        }
+
+        $formatTechBreakdown = function (array $map): array {
+            $list = array_values($map);
+            $totalMetric = array_sum(array_map(fn ($r) => $r['orders'] > 0 ? $r['orders'] : $r['sessions'], $list));
+            $useOrders = array_sum(array_column($list, 'orders')) > 0 && array_sum(array_column($list, 'sessions')) === 0;
+            $denom = $useOrders
+                ? array_sum(array_column($list, 'orders'))
+                : array_sum(array_map(fn ($r) => $r['sessions'] + $r['orders'], $list));
+            foreach ($list as &$r) {
+                $num = $useOrders ? $r['orders'] : ($r['sessions'] + $r['orders']);
+                $r['percentage'] = $denom > 0 ? round(($num / $denom) * 100, 1) : 0.0;
+            }
+            usort($list, fn ($a, $b) => ($b['orders'] <=> $a['orders']) ?: ($b['sessions'] <=> $a['sessions']));
+            return array_slice($list, 0, 12);
+        };
+
+        $osBreakdown = $formatTechBreakdown($osRollup);
+        $browserBreakdown = $formatTechBreakdown($browserRollup);
+
+        $ftList = array_values($firstTouchRollup);
+        $ftTotalOrders = array_sum(array_column($ftList, 'orders'));
+        foreach ($ftList as &$ftRow) {
+            $ftRow['percentage'] = $ftTotalOrders > 0 ? round(($ftRow['orders'] / $ftTotalOrders) * 100, 1) : 0.0;
+        }
+        usort($ftList, fn ($a, $b) => $b['orders'] <=> $a['orders']);
+
+        $topLandingPages = array_values($landingPageOrders);
+        usort($topLandingPages, fn ($a, $b) => ($b['orders'] <=> $a['orders']) ?: ($b['sessions'] <=> $a['sessions']));
+        $topLandingPages = array_slice($topLandingPages, 0, 15);
 
         return [
             'title' => 'Acquisition & Channels Report',
@@ -1355,17 +1510,22 @@ class AdminReportController extends Controller
                 'formatted' => $start->format('d-m-Y') . ' to ' . $end->format('d-m-Y'),
             ],
             'summary_kpis' => [
-                'unique_visitors' => (int) round($uniqueVisitors),
-                'sessions_clicks' => (int) round($sessionsClicks),
-                'leads_created' => (int) $leadsCount,
-                'orders_placed' => (int) $totalOrdersPlaced,
-                'total_revenue' => (float) round($totalRevenue, 2),
-                'conversion_rate' => (float) $conversionRate,
+                'unique_visitors' => $uniqueVisitors,
+                'sessions_clicks' => $sessionsClicks,
+                'leads_created' => $leadsCount,
+                'orders_placed' => $totalOrdersPlaced,
+                'total_revenue' => $totalRevenue,
+                'conversion_rate' => $conversionRate,
             ],
             'referral_breakdown' => $referralRows,
             'channel_breakdown' => $channelBreakdown,
             'channel_total' => $channelTotal,
             'device_sessions' => $deviceSessions,
+            'order_devices' => $orderDevices,
+            'os_breakdown' => $osBreakdown,
+            'browser_breakdown' => $browserBreakdown,
+            'first_touch_channels' => $ftList,
+            'top_landing_pages' => $topLandingPages,
             'storefront_domains' => $storefrontDomains,
             'platform_sales' => $platformSales,
             'daily_performance_trends' => $dailyTrends,

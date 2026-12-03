@@ -380,7 +380,30 @@ class OrderReturnService
             // Post inventory QC entry in accounting
             AccountingService::postInventoryReturnQc($return, $totalRestockedCost, $totalLossCost);
 
-            return $return->fresh(['items.product', 'items.orderItem', 'order', 'shipment']);
+            $freshReturn = $return->fresh(['items.product', 'items.orderItem', 'order', 'shipment']);
+
+            if (
+                $freshReturn->return_type === 'rto'
+                && (float) ($freshReturn->amount_collected_courier ?? 0) <= 0
+                && $totalRefundEligible <= 0
+                && $freshReturn->order
+                && $freshReturn->order->payment_status !== 'paid'
+            ) {
+                $rtoOrderId = $freshReturn->order->id;
+                $rtoId = $freshReturn->id;
+                \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($rtoOrderId, $rtoId) {
+                    $freshOrder = Order::with('items')->find($rtoOrderId);
+                    if ($freshOrder && $freshOrder->payment_status !== 'paid') {
+                        app(\App\Services\Tracking\ConversionDispatcherService::class)->enqueueOrderEvent(
+                            $freshOrder,
+                            \App\Models\ConversionDispatch::EVENT_DELIVERY_FAILED,
+                            ['order_return_id' => $rtoId, 'reason' => 'courier_rto_zero_collection']
+                        );
+                    }
+                });
+            }
+
+            return $freshReturn;
         });
     }
 
@@ -560,7 +583,7 @@ class OrderReturnService
                 $shipment->update(['rto_charge' => $rtoFee]);
             }
 
-            return $this->createReturn($order, [
+            $createdRto = $this->createReturn($order, [
                 'return_type' => 'rto',
                 'return_reason' => $webhookData['reason'] ?? 'Courier Return To Origin (Consignment failed/refused)',
                 'amount_collected_courier' => $collectedAmount,
@@ -569,6 +592,23 @@ class OrderReturnService
                 'courier_tracking_code' => $shipment->tracking_code,
                 'notes' => 'RTO automatically initiated by ' . strtoupper($shipment->provider) . ' courier webhook update.',
             ]);
+
+            if ($collectedAmount <= 0 && $order->payment_status !== 'paid') {
+                $rtoOrderId = $order->id;
+                $rtoId = $createdRto->id;
+                \App\Services\Tracking\ConversionDispatcherService::deferAfterCommit(function () use ($rtoOrderId, $rtoId) {
+                    $freshOrder = Order::with('items')->find($rtoOrderId);
+                    if ($freshOrder && $freshOrder->payment_status !== 'paid') {
+                        app(\App\Services\Tracking\ConversionDispatcherService::class)->enqueueOrderEvent(
+                            $freshOrder,
+                            \App\Models\ConversionDispatch::EVENT_DELIVERY_FAILED,
+                            ['order_return_id' => $rtoId, 'reason' => 'courier_rto_initiated']
+                        );
+                    }
+                });
+            }
+
+            return $createdRto;
         });
     }
 
