@@ -33,12 +33,16 @@ class IdempotencyService
         }
 
         $cleanKey = trim($key);
-        $requestHash = hash('sha256', json_encode($payload));
+        $requestHash = self::computeRequestHash($payload);
 
         // 1. Check if record already exists outside of long transaction
         $existing = IdempotencyKey::where('key', $cleanKey)->first();
 
         if ($existing) {
+            if (!self::matchesRequestHash($existing, $requestHash)) {
+                return self::conflictResponse();
+            }
+
             // If already completed, return stored response immediately!
             if ($existing->status === 'completed' && !empty($existing->response_body)) {
                 $decoded = json_decode($existing->response_body, true);
@@ -52,6 +56,9 @@ class IdempotencyService
                 while ((microtime(true) - $startTime) < self::LOCK_WAIT_SECONDS) {
                     usleep(250000); // 250ms
                     $refreshed = IdempotencyKey::where('key', $cleanKey)->first();
+                    if ($refreshed && !self::matchesRequestHash($refreshed, $requestHash)) {
+                        return self::conflictResponse();
+                    }
                     if ($refreshed && $refreshed->status === 'completed' && !empty($refreshed->response_body)) {
                         $decoded = json_decode($refreshed->response_body, true);
                         return response()->json($decoded, $refreshed->response_code ?: 200, ['X-Idempotency-Replayed' => 'true']);
@@ -62,6 +69,9 @@ class IdempotencyService
                 }
 
                 $latest = IdempotencyKey::where('key', $cleanKey)->first();
+                if ($latest && !self::matchesRequestHash($latest, $requestHash)) {
+                    return self::conflictResponse();
+                }
                 if ($latest && $latest->status === 'completed' && !empty($latest->response_body)) {
                     $decoded = json_decode($latest->response_body, true);
                     return response()->json($decoded, $latest->response_code ?: 200, ['X-Idempotency-Replayed' => 'true']);
@@ -88,8 +98,11 @@ class IdempotencyService
                 ]);
             });
         } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
-            // Another thread won the race to insert the key! Fetch and replay or wait
+            // Another thread won the race to insert the key! Verify fingerprint, then replay or wait
             $winner = IdempotencyKey::where('key', $cleanKey)->first();
+            if ($winner && !self::matchesRequestHash($winner, $requestHash)) {
+                return self::conflictResponse();
+            }
             if ($winner && $winner->status === 'completed' && !empty($winner->response_body)) {
                 $decoded = json_decode($winner->response_body, true);
                 return response()->json($decoded, $winner->response_code ?: 200, ['X-Idempotency-Replayed' => 'true']);
@@ -125,5 +138,45 @@ class IdempotencyService
             }
             throw $e;
         }
+    }
+
+    private static function computeRequestHash(array $payload): string
+    {
+        $normalized = self::canonicalizeValue($payload);
+        return hash('sha256', (string) json_encode($normalized, JSON_PRESERVE_ZERO_FRACTION));
+    }
+
+    private static function canonicalizeValue(mixed $value): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        $isList = array_is_list($value);
+        $result = [];
+        foreach ($value as $k => $v) {
+            $result[$k] = self::canonicalizeValue($v);
+        }
+
+        if (!$isList) {
+            ksort($result);
+        }
+
+        return $result;
+    }
+
+    private static function matchesRequestHash(IdempotencyKey $record, string $incomingHash): bool
+    {
+        if (empty($record->request_hash)) {
+            return false;
+        }
+        return hash_equals((string) $record->request_hash, $incomingHash);
+    }
+
+    private static function conflictResponse(): JsonResponse
+    {
+        return response()->json([
+            'message' => 'Idempotency key conflict: this key was already used with a different request payload.',
+        ], 409);
     }
 }

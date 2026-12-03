@@ -9,12 +9,14 @@ use App\Models\OrderPayment;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AdminOrderOperationsTest extends TestCase
 {
+    use DatabaseTransactions;
     protected User $admin;
     protected User $customer;
     protected Category $category;
@@ -57,6 +59,7 @@ class AdminOrderOperationsTest extends TestCase
             'sku' => 'SKU-' . strtoupper(Str::random(6)),
             'category_id' => $this->category->id,
             'price' => 120.00,
+            'cost_price' => 60.00,
             'stock_quantity' => 50,
             'is_active' => true,
         ], $attrs));

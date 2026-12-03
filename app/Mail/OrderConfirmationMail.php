@@ -15,10 +15,17 @@ class OrderConfirmationMail extends Mailable
     use Queueable, SerializesModels;
 
     public Order $order;
+    public ?string $guestAccessUrl = null;
 
-    public function __construct(Order $order)
+    public function __construct(Order $order, ?string $guestAccessToken = null)
     {
         $this->order = $order->loadMissing('items');
+        if (!empty($guestAccessToken)) {
+            $frontendUrl = rtrim((string) env('FRONTEND_URL', 'http://localhost:3000'), '/');
+            $this->guestAccessUrl = $frontendUrl
+                . '/order-confirmed?order_number=' . urlencode($this->order->order_number)
+                . '#access_token=' . urlencode($guestAccessToken);
+        }
     }
 
     public function envelope(): Envelope
@@ -36,6 +43,7 @@ class OrderConfirmationMail extends Mailable
             with: [
                 'order' => $this->order,
                 'items' => $this->order->items,
+                'guestAccessUrl' => $this->guestAccessUrl,
             ],
         );
     }

@@ -75,43 +75,49 @@ class AdminFinanceController extends Controller
         [$startDate, $endDate] = $this->getDateRange($request);
 
         // 1. Orders within period
-        $ordersQuery = Order::whereBetween('created_at', [$startDate, $endDate]);
+        $ordersQuery = Order::with('items')->whereBetween('created_at', [$startDate, $endDate]);
 
         $allOrders = (clone $ordersQuery)->get();
         $validOrders = $allOrders->whereNotIn('order_status', ['cancelled']);
-        $refundedOrders = $allOrders->where('order_status', 'refunded');
 
-        // Gross Sales before deductions
+        // Gross Sales before deductions (excludes cancelled orders)
         $grossSales = 0.00;
         foreach ($validOrders as $order) {
             $grossSales += (float) ($order->subtotal + $order->shipping_amount + $order->tax_amount);
         }
 
         $discounts = (float) $validOrders->sum('discount_amount');
-        $refunds = (float) $refundedOrders->sum('total_amount');
+
+        // Include cash/store-credit partial & full refunds plus issued non-cash receivable waivers
+        $refunds = (float) $validOrders->sum(function ($order) {
+            $cashAndStoreCredit = (float) ($order->amount_refunded ?? 0);
+            $nonCashWaiver = (float) ($order->non_cash_credited_amount ?? 0);
+            $recorded = round($cashAndStoreCredit + $nonCashWaiver, 2);
+            if ($recorded > 0) {
+                return $recorded;
+            }
+            return $order->order_status === 'refunded' ? (float) $order->total_amount : 0.00;
+        });
+
         $netSales = max(0, $grossSales - $discounts - $refunds);
 
-        // COGS from completed/valid orders
+        // Authoritative FIFO COGS from delivered/fulfilled non-refunded orders (never fabricate 50% estimates)
         $nonRefundedOrders = $validOrders->where('order_status', '!=', 'refunded');
         $totalCogs = 0.00;
         foreach ($nonRefundedOrders as $order) {
-            $orderCogs = (float) $order->cogs_amount;
-            // If cogs_amount was 0, compute fallback from items
+            $orderCogs = (float) ($order->cogs_amount ?? 0);
             if ($orderCogs <= 0 && $order->items->count() > 0) {
                 $orderCogs = (float) $order->items->sum('cogs_total');
-                if ($orderCogs <= 0) {
-                    $orderCogs = (float) ($order->subtotal * 0.5); // Fallback estimate
-                }
             }
-            $totalCogs += $orderCogs;
+            $totalCogs += max(0.00, $orderCogs);
         }
 
         $grossProfit = $netSales - $totalCogs;
         $grossMarginPct = $netSales > 0 ? round(($grossProfit / $netSales) * 100, 2) : 0.00;
 
-        // 2. Operating Expenses within period
+        // 2. Operating Expenses within period (exclude unposted drafts & cancelled)
         $operatingExpenses = (float) Expense::whereBetween('expense_date', [$startDate->toDateString(), $endDate->toDateString()])
-            ->where('status', '!=', 'cancelled')
+            ->whereNotIn('status', ['draft', 'cancelled'])
             ->sum('amount');
 
         $operatingProfit = $grossProfit - $operatingExpenses;
@@ -127,10 +133,10 @@ class AdminFinanceController extends Controller
         $onlineSales = (float) $onlineOrders->sum('total_amount');
         $posSales = (float) $posOrders->sum('total_amount');
 
-        // Expense by Category Breakdown
+        // Expense by Category Breakdown (exclude unposted drafts & cancelled)
         $expenseCategories = Expense::with('category')
             ->whereBetween('expense_date', [$startDate->toDateString(), $endDate->toDateString()])
-            ->where('status', '!=', 'cancelled')
+            ->whereNotIn('status', ['draft', 'cancelled'])
             ->select('expense_category_id', DB::raw('SUM(amount) as total_spent'), DB::raw('COUNT(*) as count'))
             ->groupBy('expense_category_id')
             ->get()
@@ -183,34 +189,49 @@ class AdminFinanceController extends Controller
         [$startDate, $endDate] = $this->getDateRange($request);
 
         $orderIds = Order::whereBetween('created_at', [$startDate, $endDate])
-            ->whereNotIn('order_status', ['cancelled'])
+            ->whereNotIn('order_status', ['cancelled', 'refunded'])
             ->pluck('id');
 
         $items = OrderItem::whereIn('order_id', $orderIds)->get();
+        $productIds = $items->pluck('product_id')->filter()->unique()->values();
+        $productsById = Product::with(['category', 'primaryImage', 'activeCostLayers'])
+            ->whereIn('id', $productIds)
+            ->get()
+            ->keyBy('id');
 
-        $grouped = $items->groupBy('product_id')->map(function ($orderItems, $productId) {
-            $product = Product::with(['category', 'primaryImage', 'activeCostLayers'])->find($productId);
-            $unitsSold = $orderItems->sum('quantity');
+        $grouped = $items->groupBy('product_id')->map(function ($orderItems, $productId) use ($productsById) {
+            $product = $productsById->get($productId);
+            $unitsSold = (int) $orderItems->sum('quantity');
             $grossRevenue = (float) $orderItems->sum('total_price');
             $discounts = (float) $orderItems->sum('discount_amount');
             $netRevenue = max(0, $grossRevenue - $discounts);
 
+            // Use authoritative FIFO COGS recorded on OrderItems (never fabricate 50% of revenue)
             $cogs = (float) $orderItems->sum('cogs_total');
-            if ($cogs <= 0 && $product) {
-                $cogs = (float) ($netRevenue * 0.5);
-            }
-
             $grossProfit = $netRevenue - $cogs;
             $grossMargin = $netRevenue > 0 ? round(($grossProfit / $netRevenue) * 100, 2) : 0.00;
 
-            $stockOnHand = $product ? $product->stock_quantity : 0;
+            $stockOnHand = $product ? (int) $product->stock_quantity : 0;
             $inventoryValue = 0.00;
-            if ($product) {
+            $costStatus = 'depleted';
+            $isEstimated = false;
+
+            if ($product && $stockOnHand > 0) {
+                $layerUnits = 0;
                 foreach ($product->activeCostLayers as $layer) {
-                    $inventoryValue += ($layer->remaining_quantity * (float) $layer->unit_cost);
+                    $inventoryValue += ((int) $layer->remaining_quantity * (float) $layer->unit_cost);
+                    $layerUnits += (int) $layer->remaining_quantity;
                 }
-                if ($inventoryValue <= 0 && $stockOnHand > 0) {
-                    $inventoryValue = $stockOnHand * ($product->price * 0.5);
+                if ($layerUnits > 0) {
+                    $costStatus = 'costed';
+                } elseif ($product->cost_price !== null && (float) $product->cost_price > 0) {
+                    $inventoryValue = $stockOnHand * (float) $product->cost_price;
+                    $costStatus = 'opening_cost_pending_layer';
+                    $isEstimated = true;
+                } else {
+                    $inventoryValue = 0.00;
+                    $costStatus = 'cost_not_established';
+                    $isEstimated = true;
                 }
             }
 
@@ -227,6 +248,8 @@ class AdminFinanceController extends Controller
                 'gross_margin_percentage' => $grossMargin,
                 'stock_on_hand' => $stockOnHand,
                 'inventory_value' => round($inventoryValue, 2),
+                'cost_status' => $costStatus,
+                'is_valuation_estimated' => $isEstimated,
             ];
         })->values()->sortByDesc('gross_profit')->values();
 
@@ -285,8 +308,9 @@ class AdminFinanceController extends Controller
                 return response()->json(['type' => 'orders', 'data' => $orders]);
 
             case 'expenses':
-                $expenses = Expense::with(['category', 'payeeVendor', 'createdByUser'])
+                $expenses = Expense::with(['category.chartOfAccount', 'bankAccount', 'payeeVendor', 'createdByUser'])
                     ->whereBetween('expense_date', [$startDate->toDateString(), $endDate->toDateString()])
+                    ->whereNotIn('status', ['draft', 'cancelled'])
                     ->latest('expense_date')
                     ->paginate(25);
                 return response()->json(['type' => 'expenses', 'data' => $expenses]);
@@ -316,17 +340,21 @@ class AdminFinanceController extends Controller
                 $validOrders = Order::whereBetween('created_at', [$startDate, $endDate])
                     ->whereNotIn('order_status', ['cancelled'])
                     ->get();
-                $refunds = Order::whereBetween('created_at', [$startDate, $endDate])
-                    ->where('order_status', 'refunded')
-                    ->sum('total_amount');
-                
-                $grossSales = $validOrders->sum('total_amount') + $validOrders->sum('discount_amount');
-                $discounts = $validOrders->sum('discount_amount');
+                $refunds = (float) $validOrders->sum(function ($order) {
+                    $recorded = round((float) ($order->amount_refunded ?? 0) + (float) ($order->non_cash_credited_amount ?? 0), 2);
+                    if ($recorded > 0) {
+                        return $recorded;
+                    }
+                    return $order->order_status === 'refunded' ? (float) $order->total_amount : 0.00;
+                });
+
+                $grossSales = (float) $validOrders->sum(fn($o) => $o->subtotal + $o->shipping_amount + $o->tax_amount);
+                $discounts = (float) $validOrders->sum('discount_amount');
                 $netSales = max(0, $grossSales - $discounts - $refunds);
-                $cogs = $validOrders->where('order_status', '!=', 'refunded')->sum('cogs_amount');
+                $cogs = (float) $validOrders->where('order_status', '!=', 'refunded')->sum('cogs_amount');
                 $grossProfit = $netSales - $cogs;
                 $expenses = Expense::whereBetween('expense_date', [$startDate->toDateString(), $endDate->toDateString()])
-                    ->where('status', '!=', 'cancelled')
+                    ->whereNotIn('status', ['draft', 'cancelled'])
                     ->sum('amount');
                 $netProfit = $grossProfit - $expenses;
 

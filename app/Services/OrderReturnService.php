@@ -10,6 +10,7 @@ use App\Models\OrderItem;
 use App\Models\OrderPayment;
 use App\Models\OrderReturn;
 use App\Models\OrderReturnItem;
+use App\Models\PosRegisterSession;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\Shipment;
@@ -17,6 +18,7 @@ use App\Models\StoreCreditAccount;
 use App\Models\StoreCreditTransaction;
 use App\Models\User;
 use App\Services\AccountingService;
+use App\Services\DocumentSequenceService;
 use App\Services\OrderTimelineService;
 use App\Services\StoreCreditService;
 use Carbon\Carbon;
@@ -31,13 +33,12 @@ class OrderReturnService
     public function createReturn(Order $order, array $data, ?User $actor = null): OrderReturn
     {
         return DB::transaction(function () use ($order, $data, $actor) {
+            $order = Order::where('id', $order->id)->lockForUpdate()->with('items', 'latestShipment')->firstOrFail();
             $returnType = $data['return_type'] ?? 'customer_return'; // rto, customer_return, failed_delivery, partial_rejection
             $shipment = $order->latestShipment;
 
-            // Generate unique return number: RET-YYYYMMDD-XXXX
-            $datePrefix = 'RET-' . now()->format('Ymd');
-            $todayCount = OrderReturn::where('return_number', 'LIKE', "{$datePrefix}-%")->count();
-            $returnNumber = sprintf('%s-%04d', $datePrefix, $todayCount + 1);
+            // Generate concurrency-safe unique return number: RET-YYYYMMDD-XXXX
+            $returnNumber = DocumentSequenceService::nextReturnNumber();
 
             $status = in_array($returnType, ['rto', 'failed_delivery']) ? 'in_transit' : 'initiated';
             $orderReturnStatus = in_array($returnType, ['rto', 'failed_delivery']) ? 'rto_in_transit' : 'return_requested';
@@ -139,19 +140,31 @@ class OrderReturnService
     public function receiveReturn(OrderReturn $return, array $data = [], ?User $actor = null): OrderReturn
     {
         return DB::transaction(function () use ($return, $data, $actor) {
-            $return->update([
+            $lockedReturn = OrderReturn::where('id', $return->id)->lockForUpdate()->with('order')->firstOrFail();
+
+            if ($lockedReturn->status === 'cancelled') {
+                throw new InvalidArgumentException("Cancelled Return #{$lockedReturn->return_number} cannot be received at warehouse.");
+            }
+
+            if (in_array($lockedReturn->status, ['received', 'qc_completed', 'resolved'], true)) {
+                throw new InvalidArgumentException("Return #{$lockedReturn->return_number} has already been received (status: '{$lockedReturn->status}').");
+            }
+
+            $lockedReturn->update([
                 'status' => 'received',
                 'received_at' => now(),
                 'inspection_status' => 'pending',
-                'notes' => !empty($data['notes']) ? ($return->notes ? $return->notes . "\n" . $data['notes'] : $data['notes']) : $return->notes,
-                'courier_tracking_code' => $data['courier_tracking_code'] ?? $return->courier_tracking_code,
+                'notes' => !empty($data['notes']) ? ($lockedReturn->notes ? $lockedReturn->notes . "\n" . $data['notes'] : $data['notes']) : $lockedReturn->notes,
+                'courier_tracking_code' => $data['courier_tracking_code'] ?? $lockedReturn->courier_tracking_code,
             ]);
 
-            $return->order->update([
-                'return_status' => 'received',
-            ]);
+            if ($lockedReturn->order) {
+                $lockedReturn->order->update([
+                    'return_status' => 'received',
+                ]);
+            }
 
-            return $return->fresh(['items.product', 'order', 'shipment']);
+            return $lockedReturn->fresh(['items.product', 'order', 'shipment']);
         });
     }
 
@@ -163,9 +176,21 @@ class OrderReturnService
     public function inspectAndDispose(OrderReturn $return, array $itemsData, ?User $actor = null): OrderReturn
     {
         return DB::transaction(function () use ($return, $itemsData, $actor) {
+            $lockedReturn = OrderReturn::where('id', $return->id)->lockForUpdate()->with('order')->firstOrFail();
+
+            if ($lockedReturn->status === 'cancelled') {
+                throw new InvalidArgumentException("Cancelled Return #{$lockedReturn->return_number} cannot undergo QC inspection.");
+            }
+
+            if ($lockedReturn->inspection_status !== 'pending' || !empty($lockedReturn->inspected_at)) {
+                throw new InvalidArgumentException("QC inspection has already been completed for Return #{$lockedReturn->return_number}.");
+            }
+
+            $return = $lockedReturn;
             $totalRestockedCost = 0.00;
             $totalLossCost = 0.00;
             $totalRefundEligible = 0.00;
+            $processedItems = 0;
 
             $hasDamage = false;
             $hasPass = false;
@@ -176,6 +201,7 @@ class OrderReturnService
                 if (!$returnItem) {
                     continue;
                 }
+                $processedItems++;
 
                 $disposition = $itemRow['disposition'] ?? 'restock_sellable'; // restock_sellable, quarantine_damaged, write_off_loss, return_to_customer
                 $condition = $itemRow['condition'] ?? $returnItem->condition;
@@ -304,6 +330,10 @@ class OrderReturnService
                 ]);
             }
 
+            if ($processedItems === 0) {
+                throw new InvalidArgumentException("No valid return items were provided for QC inspection.");
+            }
+
             $overallQcStatus = 'passed';
             if ($hasDamage && $hasPass) {
                 $overallQcStatus = 'partial_damage';
@@ -355,109 +385,146 @@ class OrderReturnService
     }
 
     /**
-     * Issue refund (Cash, Bank, MFS, or Store Credit) and resolve the return.
+     * Calculate refundable limits authoritatively under an active Order row lock.
+     *
+     * @return array{effective_paid: float, already_refunded: float, max_refundable: float}
+     */
+    public function calculateRefundEligibility(Order $order): array
+    {
+        $totalPaid = (float) $order->paid_amount;
+        $courierCollected = (float) ($order->amount_collected_courier ?? 0);
+        $effectivePaid = max($totalPaid, $courierCollected);
+
+        // Backward compatibility for orders marked 'paid' before payment ledger rows exist
+        if (
+            $effectivePaid <= 0
+            && in_array($order->payment_status, ['paid', 'partially_refunded'], true)
+            && !$order->payments()->where('status', 'completed')->exists()
+        ) {
+            $effectivePaid = (float) $order->total_amount;
+        }
+
+        $effectivePaid = round($effectivePaid, 2);
+        $alreadyRefunded = round((float) ($order->amount_refunded ?? 0), 2);
+        $maxRefundable = round(max(0.00, $effectivePaid - $alreadyRefunded), 2);
+
+        if ($effectivePaid <= 0 && !in_array($order->payment_status, ['paid', 'partially_paid'], true)) {
+            throw new InvalidArgumentException("Cannot issue a refund for an unpaid order. Payment must be collected before issuing a refund.");
+        }
+
+        if ($order->payment_status === 'refunded' || ($effectivePaid > 0 && $alreadyRefunded >= $effectivePaid)) {
+            throw new InvalidArgumentException("Order is already fully refunded.");
+        }
+
+        if ($maxRefundable <= 0) {
+            throw new InvalidArgumentException("Order has zero remaining refundable balance.");
+        }
+
+        return [
+            'effective_paid' => $effectivePaid,
+            'already_refunded' => $alreadyRefunded,
+            'max_refundable' => $maxRefundable,
+        ];
+    }
+
+    /**
+     * Issue refund (Cash, Bank, MFS, Store Credit, or zero-refund RTO settlement) and resolve the return.
+     * Enforces pessimistic locking on both OrderReturn and Order, collection verification,
+     * refundable caps, OrderPayment refund voucher recording, and SalesInvoice snapshot sync.
      */
     public function processRefund(OrderReturn $return, array $data, ?User $actor = null): OrderReturn
     {
         return DB::transaction(function () use ($return, $data, $actor) {
             $lockedReturn = OrderReturn::where('id', $return->id)->lockForUpdate()->firstOrFail();
-            if (in_array($lockedReturn->refund_status, ['processed', 'store_credit_issued'])) {
-                throw new \InvalidArgumentException("Return #{$lockedReturn->return_number} has already been refunded.");
+
+            if ($lockedReturn->status === 'cancelled') {
+                throw new InvalidArgumentException("Return #{$lockedReturn->return_number} has been cancelled and cannot be refunded.");
             }
 
-            $refundAmount = round((float) ($data['refund_amount'] ?? $return->refund_amount), 2);
-            $refundMethod = $data['refund_method'] ?? ($return->refund_method !== 'none' ? $return->refund_method : 'cash');
-            $notes = $data['notes'] ?? $return->notes;
-
-            if ($refundMethod === 'store_credit' && $refundAmount > 0) {
-                $customer = $return->customer ?? $return->order->user;
-                if ($customer) {
-                    $creditAccount = StoreCreditAccount::firstOrCreate(
-                        ['user_id' => $customer->id],
-                        ['balance' => 0.00, 'total_credited' => 0.00, 'total_debited' => 0.00]
-                    );
-
-                    $newBalance = round((float) $creditAccount->balance + $refundAmount, 2);
-                    $creditAccount->update([
-                        'balance' => $newBalance,
-                        'total_credited' => round((float) $creditAccount->total_credited + $refundAmount, 2),
-                    ]);
-
-                    StoreCreditTransaction::create([
-                        'account_id' => $creditAccount->id,
-                        'user_id' => $customer->id,
-                        'type' => 'refund',
-                        'amount' => $refundAmount,
-                        'balance_after' => $newBalance,
-                        'reason' => "Refund for Return #{$return->return_number} (Order #{$return->order->order_number})",
-                        'reference_type' => 'OrderReturn',
-                        'reference_id' => (string) $return->id,
-                        'created_by_user_id' => $actor?->id,
-                    ]);
-                }
+            if (in_array($lockedReturn->refund_status, ['processed', 'store_credit_issued'], true)) {
+                throw new InvalidArgumentException("Return #{$lockedReturn->return_number} has already been refunded.");
             }
+
+            // Acquire pessimistic lock on the parent Order before validating balance or mutating state
+            $order = Order::where('id', $lockedReturn->order_id)->lockForUpdate()->with('items', 'user')->firstOrFail();
+
+            $refundAmount = round((float) ($data['refund_amount'] ?? $lockedReturn->refund_amount), 2);
+            if ($refundAmount < 0) {
+                throw new InvalidArgumentException("Refund amount cannot be negative.");
+            }
+
+            $refundMethod = strtolower((string) ($data['refund_method'] ?? ($lockedReturn->refund_method !== 'none' ? $lockedReturn->refund_method : 'cash')));
+            $notes = $data['notes'] ?? $lockedReturn->notes;
 
             $isZeroRefund = ($refundAmount <= 0);
-            $refundStatus = $isZeroRefund 
-                ? 'not_required' 
-                : ($refundMethod === 'store_credit' ? 'store_credit_issued' : 'processed');
 
-            // A Return/RTO may ONLY be marked Resolved when all required actions (including QC) are complete
-            $qcCompleted = ($return->inspection_status !== 'pending' && !empty($return->inspected_at));
-            $lifecycleStatus = $qcCompleted ? 'resolved' : 'received';
-            $resolvedAt = $qcCompleted ? now() : null;
-
-            $return->update([
-                'refund_amount' => $refundAmount,
-                'refund_method' => $refundMethod,
-                'refund_status' => $refundStatus,
-                'status' => $lifecycleStatus,
-                'resolved_at' => $resolvedAt,
-                'notes' => $notes,
-            ]);
-
-            // Update order financial stats
-            $order = $return->order;
-            $newAmountRefunded = round((float) ($order->amount_refunded ?? 0.00) + $refundAmount, 2);
-
-            $paymentStatus = $order->payment_status;
-            if ($refundAmount > 0) {
-                if ($newAmountRefunded >= (float) $order->total_amount) {
-                    $paymentStatus = 'refunded';
-                } else {
-                    $paymentStatus = 'partially_refunded';
+            if ($isZeroRefund) {
+                if (!in_array($lockedReturn->return_type, ['rto', 'failed_delivery'], true) && $refundMethod !== 'none') {
+                    throw new InvalidArgumentException("Refund amount must be greater than zero for non-RTO refunds.");
                 }
+
+                // A Return/RTO may ONLY be marked Resolved when all required actions (including QC) are complete
+                $qcCompleted = ($lockedReturn->inspection_status !== 'pending' && !empty($lockedReturn->inspected_at));
+                $lifecycleStatus = $qcCompleted ? 'resolved' : 'received';
+                $resolvedAt = $qcCompleted ? now() : null;
+
+                $lockedReturn->update([
+                    'refund_amount' => $refundAmount,
+                    'refund_method' => 'none',
+                    'refund_status' => 'not_required',
+                    'status' => $lifecycleStatus,
+                    'resolved_at' => $resolvedAt,
+                    'notes' => $notes,
+                ]);
+
+                $orderStatus = $lockedReturn->return_type === 'rto' ? 'returned' : $order->order_status;
+                $order->update([
+                    'order_status' => $orderStatus,
+                    'return_status' => $lifecycleStatus,
+                ]);
+
+                // Double-entry zero-collection RTO reversal
+                AccountingService::postOrderReturn($lockedReturn->fresh('order'));
+
+                \App\Services\OrderTimelineService::recordEvent(
+                    order: $order,
+                    eventType: 'accounting_adjusted',
+                    title: "RTO Accounting Adjusted",
+                    description: "Unearned sales revenue and A/R reversed on General Ledger for Return #{$lockedReturn->return_number}.",
+                    actorName: $actor?->name ?? 'Accounting System',
+                    iconType: 'dollar',
+                    metadata: ['return_number' => $lockedReturn->return_number, 'refund_amount' => 0.00, 'refund_method' => 'none']
+                );
+            } else {
+                if ($refundMethod === 'none') {
+                    throw new InvalidArgumentException("A valid refund method is required when refund amount is greater than zero.");
+                }
+
+                if ($notes !== $lockedReturn->notes) {
+                    $lockedReturn->update(['notes' => $notes]);
+                }
+
+                app(RefundAdjustmentService::class)->createAndIssue(
+                    $order,
+                    [
+                        'order_return_id' => $lockedReturn->id,
+                        'category' => 'return_refund',
+                        'settlement_channel' => $refundMethod,
+                        'adjustment_amount' => $refundAmount,
+                        'reason' => $lockedReturn->return_reason ?: "Return #{$lockedReturn->return_number} refund",
+                        'internal_notes' => $notes,
+                    ],
+                    $actor,
+                    [
+                        'legacy_je_type' => 'OrderReturn',
+                        'legacy_je_id' => $lockedReturn->id,
+                        'legacy_je_number' => $lockedReturn->return_number,
+                        'legacy_idem_key' => "ORET-{$lockedReturn->id}",
+                    ]
+                );
             }
 
-            // Order status becomes returned if full return
-            $orderStatus = $order->order_status;
-            if ($return->return_type === 'rto' || $newAmountRefunded >= (float) $order->total_amount) {
-                $orderStatus = 'returned';
-            }
-
-            $order->update([
-                'amount_refunded' => $newAmountRefunded,
-                'payment_status' => $paymentStatus,
-                'order_status' => $orderStatus,
-                'return_status' => $lifecycleStatus,
-            ]);
-
-            // Double-entry accounting entry (posts refund entry or zero-collection RTO reversal)
-            AccountingService::postOrderReturn($return);
-
-            \App\Services\OrderTimelineService::recordEvent(
-                order: $order,
-                eventType: 'accounting_adjusted',
-                title: $refundAmount > 0 ? "Refund Issued (৳" . number_format($refundAmount, 2) . ")" : "RTO Accounting Adjusted",
-                description: $refundAmount > 0 
-                    ? "Refund of ৳" . number_format($refundAmount, 2) . " processed via {$refundMethod}." 
-                    : "Unearned sales revenue and A/R reversed on General Ledger for Return #{$return->return_number}.",
-                actorName: $actor?->name ?? 'Accounting System',
-                iconType: 'dollar',
-                metadata: ['return_number' => $return->return_number, 'refund_amount' => $refundAmount, 'refund_method' => $refundMethod]
-            );
-
-            return $return->fresh(['items.product', 'items.orderItem', 'order', 'shipment']);
+            return $lockedReturn->fresh(['items.product', 'items.orderItem', 'order.salesInvoice', 'shipment', 'payments', 'adjustments']);
         });
     }
 
@@ -620,37 +687,21 @@ class OrderReturnService
     {
         return DB::transaction(function () use ($order, $data, $actor) {
             // Lock order for update to ensure concurrency safety
-            $order = Order::where('id', $order->id)->lockForUpdate()->with('items')->firstOrFail();
+            $order = Order::where('id', $order->id)->lockForUpdate()->with('items', 'user')->firstOrFail();
 
-            // 1. Check whether order is paid
-            $totalPaid = (float) $order->paid_amount;
-            $courierCollected = (float) ($order->amount_collected_courier ?? 0);
-            $effectivePaid = max($totalPaid, $courierCollected);
+            // 1. Validate payment collection & remaining refundable balance under Order lock
+            $eligibility = $this->calculateRefundEligibility($order);
+            $effectivePaid = $eligibility['effective_paid'];
+            $maxRefundable = $eligibility['max_refundable'];
 
-            // Backward compatibility for orders marked 'paid' prior to ledger introduction
-            if ($effectivePaid <= 0 && $order->payment_status === 'paid') {
-                $effectivePaid = (float) $order->total_amount;
-            }
-
-            if ($effectivePaid <= 0 && !in_array($order->payment_status, ['paid', 'partially_paid'])) {
-                throw new InvalidArgumentException("Cannot issue a refund for an unpaid order. Payment must be collected before issuing a refund.");
-            }
-
-            // 2. Prevent duplicate refund if already fully refunded
-            $alreadyRefunded = (float) ($order->amount_refunded ?? 0);
-            if ($order->payment_status === 'refunded' || ($effectivePaid > 0 && $alreadyRefunded >= $effectivePaid)) {
-                throw new InvalidArgumentException("Order is already fully refunded.");
-            }
-
-            // 3. Verify requested refund amount against remaining collected balance
-            $maxRefundable = round(max(0.00, $effectivePaid - $alreadyRefunded), 2);
+            // 2. Verify requested refund amount against remaining collected balance
             $refundAmount = isset($data['amount']) ? round((float) $data['amount'], 2) : $maxRefundable;
 
             if ($refundAmount <= 0) {
                 throw new InvalidArgumentException("Refund amount must be greater than zero.");
             }
 
-            if ($refundAmount > $maxRefundable) {
+            if ($refundAmount > ($maxRefundable + 0.001)) {
                 throw new InvalidArgumentException("Requested refund amount (৳{$refundAmount}) exceeds maximum refundable balance (৳{$maxRefundable}).");
             }
 
@@ -658,108 +709,72 @@ class OrderReturnService
             $refundMethod = strtolower($data['refund_method'] ?? 'cash');
             $restock = !empty($data['restock']);
 
-            // 4. Inventory restock with FIFO cost layer recovery if requested
+            // Guard against double-restock if order was already cancelled or returned
+            if (in_array($order->order_status, ['cancelled', 'returned'], true)) {
+                $restock = false;
+            }
+
+            // 3. Inventory restock with FIFO cost layer recovery if requested
             $restockedCost = 0.00;
             if ($restock) {
                 $restockedCost = $this->restoreOrderInventory($order, 'refund', $actor);
             }
 
-            // 5. Restore store credit if order originally utilized store credit and full/appropriate refund
-            if (!empty($order->store_credit_amount) && (float) $order->store_credit_amount > 0) {
-                StoreCreditService::refundOrderCredit($order, $reason);
-            }
-
-            // If refund method is store_credit, credit the customer's store credit balance
-            if ($refundMethod === 'store_credit') {
-                $customer = $order->user;
-                if ($customer) {
-                    $creditAccount = StoreCreditAccount::firstOrCreate(
-                        ['user_id' => $customer->id],
-                        ['balance' => 0.00, 'total_credited' => 0.00, 'total_debited' => 0.00]
-                    );
-                    $newBalance = round((float) $creditAccount->balance + $refundAmount, 2);
-                    $creditAccount->update([
-                        'balance' => $newBalance,
-                        'total_credited' => round((float) $creditAccount->total_credited + $refundAmount, 2),
-                    ]);
-                    StoreCreditTransaction::create([
-                        'account_id' => $creditAccount->id,
-                        'user_id' => $customer->id,
-                        'type' => 'refund',
-                        'amount' => $refundAmount,
-                        'balance_after' => $newBalance,
-                        'reason' => "Refund for Order #{$order->order_number}: {$reason}",
-                        'reference_type' => 'Order',
-                        'reference_id' => (string) $order->id,
-                        'created_by_user_id' => $actor?->id,
-                    ]);
-                }
-            }
-
-            // 6. Record entry in normalized payment ledger
-            $order->payments()->create([
-                'payment_number' => OrderPayment::generatePaymentNumber(),
-                'payment_method' => $refundMethod,
-                'provider' => 'manual',
-                'amount' => $refundAmount,
-                'currency' => 'BDT',
-                'status' => 'completed',
-                'type' => 'refund',
-                'collected_at' => now(),
-                'notes' => $reason,
-                'created_by_user_id' => $actor?->id,
-            ]);
-
-            // 7. Update order refund amount and recalculate payment_status
-            $newTotalRefunded = round($alreadyRefunded + $refundAmount, 2);
-            $order->update([
-                'amount_refunded' => $newTotalRefunded,
-                'notes' => ($order->notes ? $order->notes . "\n" : "") . "Refunded ৳{$refundAmount}: {$reason}" . ($restock ? " (Restocked)" : ""),
-            ]);
-
-            $newPaymentStatus = $order->recalculatePaymentStatus();
-
-            // If fully refunded, mark order_status as refunded
-            if ($newPaymentStatus === 'refunded') {
-                $order->update(['order_status' => 'refunded']);
-            }
-
-            // 8. Post double-entry contra-revenue accounting journal
-            AccountingService::postOrderDirectRefund(
+            // 4. Issue formal RefundAdjustment (creates OrderPayment refund, optional StoreCredit, GL, POS movement, & invoice sync)
+            $adjustment = app(RefundAdjustmentService::class)->createAndIssue(
                 $order,
-                $refundAmount,
-                $refundMethod,
-                $restockedCost,
-                $actor,
-                $reason
-            );
-
-            // 9. Record timeline event
-            OrderTimelineService::recordEvent(
-                order: $order,
-                eventType: 'refunded',
-                title: "Order Refunded (৳" . number_format($refundAmount, 2) . ")",
-                description: "Refund of ৳" . number_format($refundAmount, 2) . " processed via {$refundMethod}. Reason: {$reason}" . ($restock ? " (Inventory restocked)" : ""),
-                actorName: $actor?->name ?? 'Admin',
-                iconType: 'dollar',
-                metadata: [
-                    'refund_amount' => $refundAmount,
-                    'refund_method' => $refundMethod,
+                [
+                    'category' => 'direct_refund',
+                    'settlement_channel' => $refundMethod,
+                    'adjustment_amount' => $refundAmount,
+                    'reason' => $reason,
                     'restock' => $restock,
-                    'remaining_refundable' => max(0.00, round($effectivePaid - $newTotalRefunded, 2)),
+                ],
+                $actor,
+                [
+                    'restocked_cost' => $restockedCost,
+                    'legacy_je_type' => 'OrderRefund',
+                    'legacy_je_id' => $order->id,
                 ]
             );
 
-            // 10. Audit log
+            $order->refresh();
+            $order->update([
+                'notes' => ($order->notes ? $order->notes . "\n" : "")
+                    . "Refunded ৳{$refundAmount} ({$adjustment->adjustment_number}): {$reason}"
+                    . ($restock ? " (Restocked)" : ""),
+            ]);
+
             AuditLog::log(
                 $actor,
                 'order.refunded',
                 'Order',
                 $order->id,
-                "Order {$order->order_number} refunded ৳{$refundAmount} via {$refundMethod}. Reason: {$reason}"
+                "Order {$order->order_number} refunded ৳{$refundAmount} via {$refundMethod} ({$adjustment->adjustment_number}). Reason: {$reason}"
             );
 
-            return $order->fresh(['items', 'payments']);
+            return $order->fresh(['items', 'payments', 'salesInvoice', 'adjustments']);
         });
+    }
+
+    private function recordPosCashRefundIfOpen(Order $order, float $refundAmount, string $refundMethod): void
+    {
+        if (
+            $order->order_source === 'pos'
+            && $order->pos_register_session_id
+            && $refundMethod === 'cash'
+            && $refundAmount > 0
+        ) {
+            $session = PosRegisterSession::where('id', $order->pos_register_session_id)
+                ->where('status', 'open')
+                ->lockForUpdate()
+                ->first();
+
+            if ($session) {
+                $session->increment('cash_refunds_amount', $refundAmount);
+                $session->recalculateExpectedCash();
+                $session->save();
+            }
+        }
     }
 }

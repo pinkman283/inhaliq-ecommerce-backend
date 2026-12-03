@@ -6,12 +6,17 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\Order;
 use App\Models\OrderItem;
+use App\Models\OrderPayment;
 use App\Models\PosRegisterSession;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\Setting;
 use App\Models\User;
+use App\Services\DocumentSequenceService;
+use App\Services\IdempotencyService;
 use App\Services\InventoryCostingService;
+use App\Services\OrderAttributionService;
+use App\Services\SalesInvoiceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -83,7 +88,11 @@ class AdminPosController extends Controller
             'delivery_zone' => 'nullable|string|max:100',
             'shipping_amount' => 'nullable|numeric|min:0',
             'payment_method' => 'nullable|string|in:cash,credit_card,debit_card,mobile_money,split,cash_on_delivery',
-            'payment_status' => 'nullable|string|in:pending,paid,failed,refunded',
+            'payment_status' => 'nullable|string|in:pending,paid,failed',
+            'payments' => 'nullable|array|min:1',
+            'payments.*.method' => 'required_with:payments|string|in:cash,credit_card,debit_card,mobile_money',
+            'payments.*.amount' => 'required_with:payments|numeric|min:0.01',
+            'payments.*.reference' => 'nullable|string|max:100',
             'order_status' => 'nullable|string|in:pending,processing,shipped,delivered,cancelled',
             'cash_received' => 'nullable|numeric|min:0',
             'discount_amount' => 'nullable|numeric|min:0',
@@ -109,9 +118,18 @@ class AdminPosController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($request, $validated, $session) {
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('poscheckout:' . trim((string) $rawIdemKey)) : null;
+
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            collect($validated)->except(['idempotency_key'])->all(),
+            function () use ($request, $validated, $session) {
+                try {
+                    return DB::transaction(function () use ($request, $validated, $session) {
             $subtotal = 0.00;
             $itemsData = [];
+            $orderNumber = DocumentSequenceService::nextOrderNumber();
 
             foreach ($validated['items'] as $itemInput) {
                 $quantity = (int) $itemInput['quantity'];
@@ -147,19 +165,29 @@ class AdminPosController extends Controller
                         ]);
                     }
 
-                    // Auto-replenish variant inventory if backorder/admin sale
+                    // Auditable backorder auto-replenishment if variant stock is insufficient
                     if ($variant->stock_quantity < $quantity) {
-                        $variant->update(['stock_quantity' => $quantity + 10]);
+                        InventoryCostingService::replenishPosBackorder(
+                            $product,
+                            $variant,
+                            $quantity,
+                            $orderNumber,
+                            $request->user()?->id
+                        );
                     }
 
                     $unitPrice = $variant->effective_price;
                     $variantName = $variant->name;
                     $variantAttributes = !empty($variant->variant_attributes) ? $variant->variant_attributes : null;
-                }
-
-                // Auto-replenish parent product inventory if backorder/admin sale
-                if ($product->stock_quantity < $quantity) {
-                    $product->update(['stock_quantity' => $quantity + 10]);
+                } elseif ($product->stock_quantity < $quantity) {
+                    // Auditable backorder auto-replenishment for non-variant product
+                    InventoryCostingService::replenishPosBackorder(
+                        $product,
+                        null,
+                        $quantity,
+                        $orderNumber,
+                        $request->user()?->id
+                    );
                 }
 
                 $itemDiscount = (float) ($itemInput['discount_amount'] ?? 0);
@@ -185,16 +213,64 @@ class AdminPosController extends Controller
             $orderDiscount = (float) ($validated['discount_amount'] ?? 0);
             $taxAmount = (float) ($validated['tax_amount'] ?? (Setting::isVatEnabled() ? round($subtotal * (Setting::getVatRate() / 100), 2) : 0.00));
             $shippingAmount = (float) ($validated['shipping_amount'] ?? 0.00);
-            $totalAmount = max(0, $subtotal - $orderDiscount) + $shippingAmount + $taxAmount;
+            $totalAmount = round(max(0, $subtotal - $orderDiscount) + $shippingAmount + $taxAmount, 2);
 
-            $cashReceived = (float) ($validated['cash_received'] ?? $totalAmount);
-            $changeReturned = max(0, $cashReceived - $totalAmount);
+            $payMethod = $validated['payment_method'] ?? 'cash_on_delivery';
+            $normalizedSplits = [];
+            if ($payMethod === 'split' || !empty($validated['payments'])) {
+                $rawSplits = $validated['payments'] ?? [];
+                if ($payMethod === 'split' && count($rawSplits) < 2) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payments' => ['Split payment requires at least two positive tender allocations (e.g. cash + card/MFS).'],
+                    ]);
+                }
+
+                $splitSum = 0.00;
+                foreach ($rawSplits as $leg) {
+                    $legAmt = round((float) ($leg['amount'] ?? 0), 2);
+                    if ($legAmt <= 0) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'payments' => ['Each split payment allocation must be greater than zero.'],
+                        ]);
+                    }
+                    $splitSum = round($splitSum + $legAmt, 2);
+                    $normalizedSplits[] = [
+                        'method' => $leg['method'],
+                        'amount' => $legAmt,
+                        'reference' => $leg['reference'] ?? null,
+                    ];
+                }
+
+                if ($totalAmount <= 0 || abs($splitSum - $totalAmount) > 0.01) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payments' => ["Split payment allocations (৳{$splitSum}) must match the order total (৳{$totalAmount})."],
+                    ]);
+                }
+
+                if ($payMethod !== 'split' && count($normalizedSplits) === 1 && $normalizedSplits[0]['method'] !== $payMethod) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'payments' => ['Payment leg method must match the selected payment method.'],
+                    ]);
+                }
+            }
+
+            $cashLegTotal = collect($normalizedSplits)->where('method', 'cash')->sum('amount');
+            $cashReceived = (float) ($validated['cash_received'] ?? ($payMethod === 'split' ? $cashLegTotal : $totalAmount));
+            $changeReturned = $payMethod === 'split'
+                ? max(0.00, round($cashReceived - $cashLegTotal, 2))
+                : max(0.00, round($cashReceived - $totalAmount, 2));
+
+            $resolvedPaymentStatus = $payMethod === 'split'
+                ? 'paid'
+                : ($validated['payment_status'] ?? ($session ? 'paid' : 'pending'));
+            if ($payMethod === 'cash_on_delivery' && empty($validated['payment_status'])) {
+                $resolvedPaymentStatus = 'pending';
+            }
 
             $customerName = !empty($validated['customer_name']) ? $validated['customer_name'] : 'Walk-in Customer';
             $customerPhone = !empty($validated['customer_phone']) ? $validated['customer_phone'] : 'N/A';
             $customerEmail = !empty($validated['customer_email']) ? $validated['customer_email'] : ($customerPhone !== 'N/A' ? "pos-{$customerPhone}@pos.local" : 'walkin@pos.local');
 
-            $orderNumber = 'POS-' . date('Ymd') . '-' . strtoupper(Str::random(5));
             $deliveryAddress = $validated['delivery_address'] ?? 'In-Store POS Terminal Pickup';
             $deliveryZone = $validated['delivery_zone'] ?? 'Dhaka';
 
@@ -205,10 +281,12 @@ class AdminPosController extends Controller
             );
 
             // Create Unified Order
+            $attribution = OrderAttributionService::resolveFromRequest($request, [], 'pos');
             $order = Order::create([
                 'user_id' => $validated['customer_id'] ?? null,
                 'order_number' => $orderNumber,
                 'order_source' => 'pos',
+                ...$attribution,
                 'pos_register_session_id' => $session?->id,
                 'cashier_user_id' => $request->user()->id,
                 'customer_name' => $customerName,
@@ -237,8 +315,8 @@ class AdminPosController extends Controller
                 'total_amount' => $totalAmount,
                 'cash_received' => $cashReceived,
                 'change_returned' => $changeReturned,
-                'payment_status' => $validated['payment_status'] ?? ($session ? 'paid' : 'pending'),
-                'payment_method' => $validated['payment_method'] ?? 'cash_on_delivery',
+                'payment_status' => $resolvedPaymentStatus,
+                'payment_method' => $payMethod,
                 'payment_transaction_id' => 'pos_tx_' . Str::random(12),
                 'order_status' => $validated['order_status'] ?? ($session ? 'delivered' : 'pending'),
                 'delivered_at' => ($session ? now() : null),
@@ -251,19 +329,54 @@ class AdminPosController extends Controller
                 $order->items()->create($itemData);
             }
 
-            // 2. Consume FIFO Cost Layers & Compute Real COGS & Gross Profit
-            try {
-                $order = InventoryCostingService::fulfillOrderAndComputeCogs($order);
-            } catch (\Throwable $e) {
-                \Log::warning("POS Costing Warning: " . $e->getMessage());
+            // Issue persisted immutable SalesInvoice snapshot 1:1 with order
+            $invoice = app(SalesInvoiceService::class)->issueForOrder($order, $request->user()->id);
+
+            // 2. Consume FIFO Cost Layers & Compute Real COGS & Gross Profit (atomic - throws on failure)
+            $order = InventoryCostingService::fulfillOrderAndComputeCogs($order);
+
+            // Record normalized OrderPayment ledger entries for paid POS orders without firing
+            // OrderPaymentObserver (since POS postOrderSale() debits Cash/Bank/MFS directly)
+            if ($order->payment_status === 'paid' && (float) $order->total_amount > 0) {
+                OrderPayment::withoutEvents(function () use ($order, $request, $normalizedSplits) {
+                    if (!empty($normalizedSplits)) {
+                        $legCount = count($normalizedSplits);
+                        foreach ($normalizedSplits as $idx => $leg) {
+                            $order->payments()->create([
+                                'payment_number' => OrderPayment::generatePaymentNumber(),
+                                'payment_method' => $leg['method'],
+                                'provider' => 'pos',
+                                'transaction_id' => $leg['reference'] ?: ($order->payment_transaction_id . '-' . ($idx + 1)),
+                                'amount' => $leg['amount'],
+                                'currency' => 'BDT',
+                                'status' => 'completed',
+                                'type' => $legCount > 1 ? 'partial_payment' : 'full_payment',
+                                'collected_at' => now(),
+                                'notes' => "POS Split Tender ({$leg['method']}) for {$order->order_number}",
+                                'created_by_user_id' => $request->user()?->id,
+                            ]);
+                        }
+                    } else {
+                        $order->payments()->create([
+                            'payment_number' => OrderPayment::generatePaymentNumber(),
+                            'payment_method' => $order->payment_method ?: 'cash',
+                            'provider' => 'pos',
+                            'transaction_id' => $order->payment_transaction_id,
+                            'amount' => round((float) $order->total_amount, 2),
+                            'currency' => 'BDT',
+                            'status' => 'completed',
+                            'type' => 'full_payment',
+                            'collected_at' => now(),
+                            'notes' => "POS Terminal Checkout ({$order->order_number})",
+                            'created_by_user_id' => $request->user()?->id,
+                        ]);
+                    }
+                });
+                app(SalesInvoiceService::class)->syncPaymentStatusSnapshot($order);
             }
 
-            // Post Real Double-Entry Sale Journal Entry to General Ledger
-            try {
-                \App\Services\AccountingService::postOrderSale($order);
-            } catch (\Throwable $e) {
-                \Log::warning("POS Accounting Warning: " . $e->getMessage());
-            }
+            // Post Real Double-Entry Sale Journal Entry to General Ledger (atomic - throws/rolls back on failure)
+            \App\Services\AccountingService::postOrderSale($order, $normalizedSplits);
 
             // If converted from an abandoned checkout lead, automatically update lead status and order link
             if (!empty($validated['lead_id'])) {
@@ -285,19 +398,36 @@ class AdminPosController extends Controller
                 }
             }
 
-            // 3. Update Register Session Totals if session is active
-            if ($session) {
-                $payMethod = $validated['payment_method'] ?? 'cash';
-                if ($payMethod === 'cash') {
-                    $session->increment('cash_sales_amount', $totalAmount);
-                } elseif ($payMethod === 'credit_card' || $payMethod === 'debit_card') {
-                    $session->increment('card_sales_amount', $totalAmount);
-                } else {
-                    $session->increment('mobile_sales_amount', $totalAmount);
-                }
+            // 3. Update Register Session Totals if session is active and payment was actually collected
+            if ($session && $order->payment_status === 'paid') {
+                $lockedSession = PosRegisterSession::where('id', $session->id)->lockForUpdate()->first();
+                if ($lockedSession) {
+                    if (!empty($normalizedSplits)) {
+                        foreach ($normalizedSplits as $splitLeg) {
+                            $legMethod = $splitLeg['method'];
+                            $legAmt = (float) $splitLeg['amount'];
+                            if ($legMethod === 'cash') {
+                                $lockedSession->increment('cash_sales_amount', $legAmt);
+                            } elseif ($legMethod === 'credit_card' || $legMethod === 'debit_card') {
+                                $lockedSession->increment('card_sales_amount', $legAmt);
+                            } elseif ($legMethod === 'mobile_money') {
+                                $lockedSession->increment('mobile_sales_amount', $legAmt);
+                            }
+                        }
+                    } else {
+                        $payMethod = $validated['payment_method'] ?? 'cash';
+                        if ($payMethod === 'cash') {
+                            $lockedSession->increment('cash_sales_amount', $totalAmount);
+                        } elseif ($payMethod === 'credit_card' || $payMethod === 'debit_card') {
+                            $lockedSession->increment('card_sales_amount', $totalAmount);
+                        } elseif ($payMethod === 'mobile_money') {
+                            $lockedSession->increment('mobile_sales_amount', $totalAmount);
+                        }
+                    }
 
-                $session->recalculateExpectedCash();
-                $session->save();
+                    $lockedSession->recalculateExpectedCash();
+                    $lockedSession->save();
+                }
             }
 
             AuditLog::log(
@@ -305,15 +435,16 @@ class AdminPosController extends Controller
                 'pos.sale_completed',
                 'Order',
                 $order->id,
-                "User {$request->user()->name} processed POS Order {$order->order_number} (Total: \${$order->total_amount}, COGS: \${$order->cogs_amount}, Gross Profit: \${$order->gross_profit})."
+                "User {$request->user()->name} processed POS Order {$order->order_number} (Total: ৳{$order->total_amount}, COGS: ৳{$order->cogs_amount}, Gross Profit: ৳{$order->gross_profit})."
             );
 
             return response()->json([
                 'message' => "Sale completed successfully! Order #{$order->order_number}",
-                'order' => $order->load(['items', 'cashier', 'posSession']),
+                'order' => $order->load(['items', 'payments', 'cashier', 'posSession', 'salesInvoice']),
                 'receipt' => [
                     'order_id' => $order->id,
-                    'invoice_number' => $order->invoice_number,
+                    'invoice_id' => $invoice->id,
+                    'invoice_number' => $invoice->invoice_number,
                     'order_number' => $order->order_number,
                     'date' => $order->created_at->format('Y-m-d H:i:s'),
                     'cashier' => $request->user()->name,
@@ -327,10 +458,17 @@ class AdminPosController extends Controller
                     'tax' => $taxAmount,
                     'total' => $totalAmount,
                     'payment_method' => $validated['payment_method'] ?? 'cash_on_delivery',
+                    'payments' => $normalizedSplits,
                     'cash_received' => $cashReceived,
                     'change' => $changeReturned,
                 ],
             ], 201);
-        });
+                    });
+                } catch (\InvalidArgumentException|\LogicException|\RuntimeException $e) {
+                    return response()->json(['message' => $e->getMessage()], 422);
+                }
+            },
+            $request->user()?->id
+        );
     }
 }

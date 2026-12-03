@@ -78,10 +78,12 @@ class AdminInventoryController extends Controller
         $oldStock = $product->stock_quantity;
 
         $validated = $request->validate([
-            'adjustment' => 'required|integer', // Can be positive or negative
+            'adjustment' => 'required|integer|not_in:0', // Can be positive or negative
             'reason' => 'required|string|max:255',
             'variant_id' => 'nullable|integer|exists:product_variants,id',
             'unit_cost' => 'nullable|numeric|min:0',
+            'offset_coa_id' => 'nullable|integer|exists:chart_of_accounts,id',
+            'entry_date' => 'nullable|date',
         ]);
 
         $hasVariants = $product->variants()->exists();
@@ -119,7 +121,9 @@ class AdminInventoryController extends Controller
                 (int) $validated['adjustment'],
                 $validated['reason'],
                 $request->user(),
-                isset($validated['unit_cost']) ? (float)$validated['unit_cost'] : null
+                isset($validated['unit_cost']) ? (float)$validated['unit_cost'] : null,
+                isset($validated['offset_coa_id']) ? (int) $validated['offset_coa_id'] : null,
+                $validated['entry_date'] ?? null
             );
 
             // Re-synchronize parent stock if product has variants
@@ -144,6 +148,7 @@ class AdminInventoryController extends Controller
             'message' => "Stock for '{$product->name}' updated to {$product->fresh()->stock_quantity} units.",
             'product' => $product->fresh(['category', 'primaryImage', 'variants']),
             'movement' => $movement,
+            'journal_entry' => $movement->journalEntry,
         ]);
     }
 }

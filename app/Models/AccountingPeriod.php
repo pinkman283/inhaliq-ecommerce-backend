@@ -22,6 +22,10 @@ class AccountingPeriod extends Model
         'status',
         'closed_at',
         'closed_by_user_id',
+        'reopened_at',
+        'reopened_by_user_id',
+        'reopen_reason',
+        'notes',
     ];
 
     protected $casts = [
@@ -29,6 +33,7 @@ class AccountingPeriod extends Model
         'start_date' => 'date',
         'end_date' => 'date',
         'closed_at' => 'datetime',
+        'reopened_at' => 'datetime',
     ];
 
     public function fiscalYear(): BelongsTo
@@ -41,6 +46,11 @@ class AccountingPeriod extends Model
         return $this->belongsTo(User::class, 'closed_by_user_id');
     }
 
+    public function reopenedByUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'reopened_by_user_id');
+    }
+
     public function reconciliationSessions(): HasMany
     {
         return $this->hasMany(ReconciliationSession::class, 'accounting_period_id');
@@ -49,6 +59,11 @@ class AccountingPeriod extends Model
     public function isOpen(): bool
     {
         return $this->status === 'open';
+    }
+
+    public function isClosing(): bool
+    {
+        return $this->status === 'closing';
     }
 
     public function isClosed(): bool

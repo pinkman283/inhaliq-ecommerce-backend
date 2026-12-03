@@ -177,27 +177,85 @@ class StoreCreditService
     }
 
     /**
-     * Restore store credit if an order that used store credit is refunded.
+     * Net restored order store credit (historical 'Order' refund credits minus any 'OrderCreditReversal' debits).
      */
-    public static function refundOrderCredit(Order $order, ?string $reason = null): void
+    public static function getNetRestoredOrderCredit(Order $order): float
     {
-        $creditAmount = (float) ($order->store_credit_amount ?? 0);
+        if (!$order->user_id) {
+            return 0.00;
+        }
+
+        $restoredGross = round((float) StoreCreditTransaction::where('user_id', $order->user_id)
+            ->where('reference_type', 'Order')
+            ->where('reference_id', (string) $order->id)
+            ->where('type', 'refund')
+            ->sum('amount'), 2);
+
+        $reversedRestore = round((float) StoreCreditTransaction::where('user_id', $order->user_id)
+            ->where('reference_type', 'OrderCreditReversal')
+            ->where('reference_id', (string) $order->id)
+            ->where('type', 'debit')
+            ->sum('amount'), 2);
+
+        return max(0.00, round($restoredGross - $reversedRestore, 2));
+    }
+
+    /**
+     * Restore store credit if an order that used store credit is cancelled or fully refunded.
+     * Idempotent against duplicate restoration beyond order->store_credit_amount.
+     */
+    public static function refundOrderCredit(Order $order, ?string $reason = null, ?float $maxAmount = null, ?User $actor = null): float
+    {
+        $result = self::refundOrderCreditWithTransaction($order, $reason, $maxAmount, $actor);
+        return $result['amount'];
+    }
+
+    /**
+     * Same as refundOrderCredit(), returning both restored amount and created StoreCreditTransaction for traceability.
+     *
+     * @return array{amount: float, transaction: ?StoreCreditTransaction}
+     */
+    public static function refundOrderCreditWithTransaction(
+        Order $order,
+        ?string $reason = null,
+        ?float $maxAmount = null,
+        ?User $actor = null
+    ): array {
+        $creditAmount = round((float) ($order->store_credit_amount ?? 0), 2);
         if ($creditAmount <= 0 || !$order->user_id) {
-            return;
+            return ['amount' => 0.00, 'transaction' => null];
         }
 
         $user = User::find($order->user_id);
         if (!$user) {
-            return;
+            return ['amount' => 0.00, 'transaction' => null];
         }
 
-        self::credit(
-            $user,
-            $creditAmount,
-            $reason ?: "Store credit refunded for Order #{$order->order_number}",
-            'refund',
-            'Order',
-            (string) $order->id
-        );
+        return DB::transaction(function () use ($order, $user, $creditAmount, $reason, $maxAmount, $actor) {
+            StoreCreditAccount::where('user_id', $user->id)->lockForUpdate()->first();
+
+            $alreadyRestored = self::getNetRestoredOrderCredit($order);
+
+            $remaining = max(0.00, round($creditAmount - $alreadyRestored, 2));
+            if ($maxAmount !== null) {
+                $remaining = min($remaining, max(0.00, round($maxAmount, 2)));
+            }
+
+            if ($remaining <= 0) {
+                return ['amount' => 0.00, 'transaction' => null];
+            }
+
+            $tx = self::credit(
+                $user,
+                $remaining,
+                $reason ?: "Store credit refunded for Order #{$order->order_number}",
+                'refund',
+                'Order',
+                (string) $order->id,
+                $actor
+            );
+
+            return ['amount' => $remaining, 'transaction' => $tx];
+        });
     }
 }

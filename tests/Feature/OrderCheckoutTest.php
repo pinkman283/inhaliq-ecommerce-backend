@@ -5,10 +5,12 @@ namespace Tests\Feature;
 use App\Models\Category;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class OrderCheckoutTest extends TestCase
 {
+    use DatabaseTransactions;
     public function test_checkout_rejects_fake_online_payment_methods(): void
     {
         $category = Category::firstOrCreate(['slug' => 'test-cat'], ['name' => 'Test Category']);

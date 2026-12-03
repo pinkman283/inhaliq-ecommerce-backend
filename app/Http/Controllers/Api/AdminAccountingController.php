@@ -11,13 +11,23 @@ use App\Models\JournalEntry;
 use App\Models\JournalEntryLine;
 use App\Models\Order;
 use App\Models\PurchaseOrder;
+use App\Models\SupplierInvoice;
 use App\Models\SupplierPayment;
 use App\Models\Vendor;
 use App\Services\AccountingService;
+use App\Services\AdminNotificationService;
+use App\Services\CsvSanitizer;
+use App\Services\ErpControlService;
+use App\Services\FinancialReportingService;
+use App\Services\IdempotencyService;
+use App\Services\SupplierPaymentService;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use LogicException;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AdminAccountingController extends Controller
@@ -85,10 +95,14 @@ class AdminAccountingController extends Controller
         $this->checkPermission($request, 'accounting.view', 'finance.reports_view');
         [$startDate, $endDate] = $this->getDateRange($request);
 
-        // Subquery for journal entry lines within date range
+        // Subquery for operational journal entry lines within date range (exclude Year-End Closing entries)
         $periodLineQuery = JournalEntryLine::whereHas('journalEntry', function ($q) use ($startDate, $endDate) {
             $q->where('status', 'posted')
-              ->whereBetween('entry_date', [$startDate->toDateString(), $endDate->toDateString()]);
+              ->whereBetween('entry_date', [$startDate->toDateString(), $endDate->toDateString()])
+              ->where(function ($sub) {
+                  $sub->whereNull('source_module')
+                      ->orWhere('source_module', '!=', 'FISCAL_YEAR_CLOSE');
+              });
         });
 
         // 1. Revenue: 4000-series
@@ -132,14 +146,24 @@ class AdminAccountingController extends Controller
               ->where('entry_date', '<=', $endDate->toDateString());
         });
 
-        // Accounts Receivable (1100)
-        $arCoa = ChartOfAccount::where('account_code', '1100')->first();
-        $arBal = 0.00;
-        if ($arCoa) {
-            $arLine = (clone $cumulativeQuery)->where('chart_of_account_id', $arCoa->id)
+        // Accounts Receivable (1100 direct + 1120 Courier COD Clearing)
+        $arDirectCoa = ChartOfAccount::where('account_code', '1100')->first();
+        $arDirectBal = 0.00;
+        if ($arDirectCoa) {
+            $arLine = (clone $cumulativeQuery)->where('chart_of_account_id', $arDirectCoa->id)
                 ->selectRaw('SUM(debit) - SUM(credit) as bal')->first();
-            $arBal = max(0, (float) ($arLine->bal ?? 0));
+            $arDirectBal = max(0, (float) ($arLine->bal ?? 0));
         }
+
+        $codClearingCoa = ChartOfAccount::where('account_code', '1120')->first();
+        $codClearingBal = 0.00;
+        if ($codClearingCoa) {
+            $codLine = (clone $cumulativeQuery)->where('chart_of_account_id', $codClearingCoa->id)
+                ->selectRaw('SUM(debit) - SUM(credit) as bal')->first();
+            $codClearingBal = max(0, (float) ($codLine->bal ?? 0));
+        }
+
+        $arBal = round($arDirectBal + $codClearingBal, 2);
 
         // Accounts Payable (2010)
         $apCoa = ChartOfAccount::where('account_code', '2010')->first();
@@ -200,6 +224,10 @@ class AdminAccountingController extends Controller
             ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
             ->where('journal_entries.status', 'posted')
             ->whereBetween('journal_entries.entry_date', [$startDate->toDateString(), $endDate->toDateString()])
+            ->where(function ($sub) {
+                $sub->whereNull('journal_entries.source_module')
+                    ->orWhere('journal_entries.source_module', '!=', 'FISCAL_YEAR_CLOSE');
+            })
             ->select('journal_entries.entry_date')
             ->selectRaw("SUM(CASE WHEN chart_of_accounts.account_type = 'revenue' THEN (journal_entry_lines.credit - journal_entry_lines.debit) ELSE 0 END) as daily_revenue")
             ->selectRaw("SUM(CASE WHEN chart_of_accounts.account_type = 'cogs' THEN (journal_entry_lines.debit - journal_entry_lines.credit) ELSE 0 END) as daily_cogs")
@@ -251,6 +279,8 @@ class AdminAccountingController extends Controller
                 'net_profit' => round($netProfit, 2),
                 'net_margin_percent' => $netMargin,
                 'accounts_receivable' => round($arBal, 2),
+                'accounts_receivable_direct' => round($arDirectBal, 2),
+                'courier_cod_clearing' => round($codClearingBal, 2),
                 'accounts_payable' => round($apBal, 2),
                 'liquid_cash_and_bank' => round($totalLiquidCash, 2),
                 'inventory_valuation' => round($inventoryAssetVal, 2),
@@ -270,7 +300,7 @@ class AdminAccountingController extends Controller
      */
     public function accounts(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'accounting.view');
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
 
         $query = ChartOfAccount::query();
 
@@ -343,9 +373,19 @@ class AdminAccountingController extends Controller
      */
     public function ledger(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'accounting.view');
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
 
-        $query = JournalEntry::with(['lines.account', 'createdByUser']);
+        $query = JournalEntry::with([
+            'lines.account',
+            'createdByUser',
+            'reversalEntry:id,entry_number,entry_date,reference_number',
+            'reversedByEntry:id,entry_number,entry_date,reference_number',
+        ]);
+
+        // Reference type filter
+        if ($request->filled('reference_type') && $request->input('reference_type') !== 'all') {
+            $query->where('reference_type', $request->input('reference_type'));
+        }
 
         // Search
         if ($request->filled('search')) {
@@ -427,19 +467,51 @@ class AdminAccountingController extends Controller
         ]);
 
         try {
+            $totalAmount = round(collect($validated['lines'])->sum(fn ($l) => (float) ($l['debit'] ?? 0)), 2);
+            $requiresApproval = $request->boolean('submit_for_approval')
+                || $totalAmount >= ErpControlService::MANUAL_JE_APPROVAL_THRESHOLD;
+
             $header = [
                 'entry_date' => $validated['entry_date'],
                 'narration' => $validated['narration'],
                 'reference_type' => 'Manual',
                 'reference_number' => $validated['reference_number'] ?? null,
+                'source_module' => $requiresApproval ? 'MANUAL_PENDING_APPROVAL' : 'MANUAL',
                 'created_by_user_id' => $request->user()?->id,
-                'status' => 'posted',
+                'status' => $requiresApproval ? 'draft' : 'posted',
             ];
 
             $journalEntry = AccountingService::postJournalEntry($header, $validated['lines']);
 
+            if ($requiresApproval) {
+                \App\Models\AuditLog::log(
+                    $request->user(),
+                    'accounting.manual_je_submitted_for_approval',
+                    'JournalEntry',
+                    $journalEntry->id,
+                    "Manual Journal Entry {$journalEntry->entry_number} (৳" . number_format($totalAmount, 2) . ") queued for checker approval."
+                );
+                AdminNotificationService::send(
+                    'erp_approval',
+                    "Manual JE Pending Approval: {$journalEntry->entry_number}",
+                    "Amount ৳" . number_format($totalAmount, 2) . " exceeds auto-post threshold and requires checker sign-off.",
+                    '/admin/accounting/controls',
+                    ['journal_entry_id' => $journalEntry->id, 'amount' => $totalAmount],
+                    'warning',
+                    'accounting.approve'
+                );
+
+                return response()->json([
+                    'success' => true,
+                    'requires_approval' => true,
+                    'message' => "Journal Entry {$journalEntry->entry_number} queued for checker approval (≥ ৳" . number_format(ErpControlService::MANUAL_JE_APPROVAL_THRESHOLD, 0) . ").",
+                    'entry' => $journalEntry,
+                ], 202);
+            }
+
             return response()->json([
                 'success' => true,
+                'requires_approval' => false,
                 'message' => "Journal Entry {$journalEntry->entry_number} posted successfully.",
                 'entry' => $journalEntry,
             ], 201);
@@ -452,15 +524,61 @@ class AdminAccountingController extends Controller
     }
 
     /**
+     * 5b. Reverse an eligible posted Manual Journal Entry
+     */
+    public function reverseJournalEntry(Request $request, int $id): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.manage');
+
+        $validated = $request->validate([
+            'reason' => 'required|string|min:3|max:500',
+            'reversal_date' => 'nullable|date',
+        ]);
+
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? "rev_manual_je:{$id}:" . trim((string) $rawIdemKey) : null;
+
+        try {
+            return IdempotencyService::run(
+                $scopedIdemKey,
+                ['journal_entry_id' => $id, ...$validated],
+                function () use ($request, $id, $validated) {
+                    $entry = JournalEntry::findOrFail($id);
+                    $reversal = AccountingService::reverseManualJournalEntry(
+                        $entry,
+                        $validated['reason'],
+                        $request->user()->id,
+                        $validated['reversal_date'] ?? null
+                    );
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => "Entry {$entry->entry_number} reversed via {$reversal->entry_number}.",
+                        'reversal_entry' => $reversal,
+                        'original_entry' => $entry->fresh(['lines.account', 'reversalEntry:id,entry_number,entry_date']),
+                    ], 201);
+                },
+                $request->user()?->id
+            );
+        } catch (InvalidArgumentException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
      * 6. Accounts Receivable (Customer Dues & Aging)
      */
     public function receivables(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'accounting.view');
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
 
-        // Orders with pending or unpaid payment status
-        $orders = Order::where('order_status', '!=', 'cancelled')
-            ->where('payment_status', '!=', 'paid')
+        // Orders with potential unpaid receivable balances (exclude cancelled and fully refunded orders;
+        // partially refunded orders with positive outstanding balances remain eligible).
+        $orders = Order::whereNotIn('order_status', ['cancelled', 'refunded'])
+            ->whereNotIn('payment_status', ['paid', 'refunded'])
             ->with(['user', 'items'])
             ->orderBy('created_at', 'desc')
             ->get();
@@ -474,11 +592,35 @@ class AdminAccountingController extends Controller
             'total_receivable' => 0.00,
         ];
 
-        $unpaidOrders = $orders->map(function ($order) use ($now, &$aging) {
-            $paidAmount = (float) CustomerPayment::where('order_id', $order->id)->sum('amount');
-            $dueAmount = max(0, round((float) $order->total_amount - $paidAmount, 2));
-
+        $activeDues = $orders->map(function ($order) use ($now) {
+            $grossTotal = round((float) $order->total_amount, 2);
+            $nonCashCredited = round((float) ($order->non_cash_credited_amount ?? 0), 2);
+            $effectiveCollectible = (float) $order->effective_collectible_total;
+            $paidAmount = round((float) $order->paid_amount, 2);
+            $dueAmount = (float) $order->outstanding_balance;
             $daysOverdue = (int) $order->created_at->diffInDays($now);
+
+            return [
+                'id' => $order->id,
+                'order_number' => $order->order_number,
+                'customer_name' => $order->customer_name,
+                'customer_email' => $order->customer_email,
+                'customer_phone' => $order->customer_phone,
+                'order_date' => $order->created_at->toDateString(),
+                'days_open' => $daysOverdue,
+                'total_amount' => $grossTotal,
+                'non_cash_credited_amount' => $nonCashCredited,
+                'effective_collectible_total' => $effectiveCollectible,
+                'paid_amount' => $paidAmount,
+                'due_amount' => $dueAmount,
+                'payment_status' => $order->payment_status,
+                'order_status' => $order->order_status,
+            ];
+        })->filter(fn ($o) => $o['due_amount'] > 0)->values();
+
+        foreach ($activeDues as $dueOrder) {
+            $dueAmount = (float) $dueOrder['due_amount'];
+            $daysOverdue = (int) $dueOrder['days_open'];
 
             if ($daysOverdue <= 30) {
                 $aging['current'] += $dueAmount;
@@ -490,28 +632,10 @@ class AdminAccountingController extends Controller
                 $aging['days_90_plus'] += $dueAmount;
             }
             $aging['total_receivable'] += $dueAmount;
+        }
 
-            return [
-                'id' => $order->id,
-                'order_number' => $order->order_number,
-                'customer_name' => $order->customer_name,
-                'customer_email' => $order->customer_email,
-                'customer_phone' => $order->customer_phone,
-                'order_date' => $order->created_at->toDateString(),
-                'days_open' => $daysOverdue,
-                'total_amount' => round((float) $order->total_amount, 2),
-                'paid_amount' => round($paidAmount, 2),
-                'due_amount' => $dueAmount,
-                'payment_status' => $order->payment_status,
-                'order_status' => $order->order_status,
-            ];
-        });
-
-        // Filter out fully cleared orders if any
-        $activeDues = $unpaidOrders->filter(fn($o) => $o['due_amount'] > 0)->values();
-
-        $totalInvoiced = round($unpaidOrders->sum('total_amount'), 2);
-        $totalCollected = round($unpaidOrders->sum('paid_amount'), 2);
+        $totalInvoiced = round((float) $activeDues->sum('effective_collectible_total'), 2);
+        $totalCollected = round((float) $activeDues->sum('paid_amount'), 2);
         $totalDue = round($aging['total_receivable'], 2);
         $collectionRate = ($totalInvoiced > 0) ? round(($totalCollected / $totalInvoiced) * 100, 1) : 0;
         $dueSoon = round($aging['current'], 2);
@@ -563,59 +687,106 @@ class AdminAccountingController extends Controller
             'notes' => 'nullable|string|max:500',
         ]);
 
-        $order = Order::findOrFail($validated['order_id']);
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? 'custpay:' . trim((string) $rawIdemKey) : null;
 
-        $paymentNumber = 'CPAY-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
+        try {
+            return \App\Services\IdempotencyService::run(
+                $scopedIdemKey,
+                $validated,
+                function () use ($request, $validated) {
+                    return DB::transaction(function () use ($request, $validated) {
+                        \App\Services\PeriodLockGuard::assertOpen($validated['payment_date']);
+                        $order = Order::where('id', $validated['order_id'])->lockForUpdate()->firstOrFail();
+                    $requestedAmount = round((float) $validated['amount'], 2);
+                    $outstanding = round((float) $order->outstanding_balance, 2);
 
-        $payment = CustomerPayment::create([
-            'payment_number' => $paymentNumber,
-            'order_id' => $order->id,
-            'user_id' => $order->user_id,
-            'amount' => $validated['amount'],
-            'payment_method' => $validated['payment_method'],
-            'bank_account_id' => $validated['bank_account_id'] ?? null,
-            'payment_date' => $validated['payment_date'],
-            'reference_number' => $validated['reference_number'] ?? null,
-            'notes' => $validated['notes'] ?? null,
-            'created_by_user_id' => $request->user()?->id,
-        ]);
+                    if ($order->order_status === 'cancelled' || $order->payment_status === 'refunded') {
+                        return response()->json([
+                            'message' => "Cannot record customer payment for a {$order->order_status} or refunded order.",
+                        ], 422);
+                    }
 
-        // Record in normalized payment ledger
-        $order->payments()->create([
-            'payment_number' => \App\Models\OrderPayment::generatePaymentNumber(),
-            'payment_method' => $validated['payment_method'],
-            'provider' => 'manual',
-            'transaction_id' => $validated['reference_number'] ?? null,
-            'amount' => $validated['amount'],
-            'currency' => 'BDT',
-            'status' => 'completed',
-            'type' => ((float) $order->paid_amount + (float) $validated['amount'] >= (float) $order->total_amount) ? 'full_payment' : 'partial_payment',
-            'collected_at' => $validated['payment_date'] ?? now(),
-            'notes' => $validated['notes'] ?? null,
-            'created_by_user_id' => $request->user()?->id,
-        ]);
+                    if ((float) $order->total_amount > 0 && ($outstanding <= 0 || $requestedAmount > ($outstanding + 0.01))) {
+                        return response()->json([
+                            'message' => $outstanding <= 0
+                                ? "Order #{$order->order_number} is already fully paid."
+                                : "Payment amount (৳{$requestedAmount}) exceeds remaining outstanding balance (৳{$outstanding}).",
+                        ], 422);
+                    }
 
-        $order->recalculatePaymentStatus();
+                    $paymentNumber = \App\Services\DocumentSequenceService::nextCustomerPaymentNumber();
 
-        $journalEntry = AccountingService::postCustomerPayment($payment);
+                    $payment = CustomerPayment::create([
+                        'payment_number' => $paymentNumber,
+                        'order_id' => $order->id,
+                        'user_id' => $order->user_id,
+                        'amount' => $requestedAmount,
+                        'payment_method' => $validated['payment_method'],
+                        'bank_account_id' => $validated['bank_account_id'] ?? null,
+                        'payment_date' => $validated['payment_date'],
+                        'reference_number' => $validated['reference_number'] ?? null,
+                        'notes' => $validated['notes'] ?? null,
+                        'created_by_user_id' => $request->user()?->id,
+                    ]);
 
-        return response()->json([
-            'success' => true,
-            'message' => "Payment of \${$payment->amount} recorded for Order #{$order->order_number}.",
-            'payment' => $payment->load('bankAccount'),
-            'journal_entry' => $journalEntry,
-        ], 201);
+                    $ledgerNote = trim((!empty($validated['notes']) ? $validated['notes'] . ' ' : '') . "[Voucher: {$paymentNumber}]");
+
+                    // Record in normalized payment ledger without firing OrderPaymentObserver
+                    // so postCustomerPayment() posts the single authoritative GL journal entry.
+                    \App\Models\OrderPayment::withoutEvents(function () use ($order, $validated, $requestedAmount, $paymentNumber, $ledgerNote, $request) {
+                        $type = ((float) $order->paid_amount + $requestedAmount >= (float) $order->total_amount)
+                            ? 'full_payment'
+                            : 'partial_payment';
+
+                        $order->payments()->create([
+                            'payment_number' => \App\Models\OrderPayment::generatePaymentNumber(),
+                            'payment_method' => $validated['payment_method'],
+                            'provider' => 'manual',
+                            'transaction_id' => !empty($validated['reference_number']) ? $validated['reference_number'] : $paymentNumber,
+                            'amount' => $requestedAmount,
+                            'currency' => 'BDT',
+                            'status' => 'completed',
+                            'type' => $type,
+                            'collected_at' => $validated['payment_date'] ?? now(),
+                            'notes' => $ledgerNote,
+                            'created_by_user_id' => $request->user()?->id,
+                        ]);
+                    });
+
+                    $journalEntry = AccountingService::postCustomerPayment($payment);
+                    $order->refresh();
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => "Payment of ৳{$payment->amount} recorded for Order #{$order->order_number}.",
+                        'payment' => $payment->load('bankAccount'),
+                        'order' => $order->load('salesInvoice'),
+                        'journal_entry' => $journalEntry,
+                    ], 201);
+                });
+            },
+            $request->user()?->id
+        );
+        } catch (InvalidArgumentException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        }
     }
 
     /**
-     * 8. Accounts Payable (Supplier Dues & Aging)
+     * 8. Accounts Payable (Authoritative Supplier Bills, Advances & Aging)
      */
     public function payables(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'accounting.view');
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
 
-        $goodsReceipts = GoodsReceipt::with(['purchaseOrder', 'vendor', 'items'])
-            ->orderBy('received_date', 'desc')
+        $bills = SupplierInvoice::with(['purchaseOrder', 'vendor', 'items.goodsReceipt'])
+            ->whereIn('status', ['posted', 'partially_paid', 'paid'])
+            ->orderBy('due_date', 'asc')
+            ->orderBy('id', 'desc')
             ->get();
 
         $now = Carbon::now();
@@ -627,24 +798,14 @@ class AdminAccountingController extends Controller
             'total_payable' => 0.00,
         ];
 
-        // Track unpaid receipts per PO/Vendor
-        $openPayables = $goodsReceipts->map(function ($receipt) use ($now, &$aging) {
-            $totalReceived = 0.00;
-            foreach ($receipt->items as $item) {
-                $totalReceived += (float) ($item->quantity_received * $item->unit_cost);
-            }
+        $openPayables = $bills->filter(fn (SupplierInvoice $bill) => $bill->due_amount > 0)
+            ->map(function (SupplierInvoice $bill) use ($now, &$aging) {
+                $dueAmount = $bill->due_amount;
+                $invDate = Carbon::parse($bill->invoice_date ?: $bill->created_at);
+                $dueDate = Carbon::parse($bill->due_date ?: $invDate);
+                $daysOpen = (int) $invDate->diffInDays($now);
+                $daysPastDue = $dueDate->isPast() ? (int) $dueDate->diffInDays($now) : 0;
 
-            // Sum payments made for this PO
-            $paidAmount = 0.00;
-            if ($receipt->purchase_order_id) {
-                $paidAmount = (float) SupplierPayment::where('purchase_order_id', $receipt->purchase_order_id)->sum('amount');
-            }
-
-            $dueAmount = max(0, round($totalReceived - $paidAmount, 2));
-            $receiptDate = Carbon::parse($receipt->received_date ?: $receipt->created_at);
-            $daysOpen = (int) $receiptDate->diffInDays($now);
-
-            if ($dueAmount > 0) {
                 if ($daysOpen <= 30) {
                     $aging['current'] += $dueAmount;
                 } elseif ($daysOpen <= 60) {
@@ -655,37 +816,107 @@ class AdminAccountingController extends Controller
                     $aging['days_90_plus'] += $dueAmount;
                 }
                 $aging['total_payable'] += $dueAmount;
-            }
 
-            return [
-                'id' => $receipt->id,
-                'receipt_number' => $receipt->receipt_number,
-                'po_number' => $receipt->purchaseOrder?->po_number,
-                'purchase_order_id' => $receipt->purchase_order_id,
-                'vendor_id' => $receipt->vendor_id,
-                'vendor_name' => $receipt->vendor?->name,
-                'received_date' => $receiptDate->toDateString(),
-                'days_open' => $daysOpen,
-                'total_amount' => round($totalReceived, 2),
-                'paid_amount' => round($paidAmount, 2),
-                'due_amount' => $dueAmount,
-            ];
-        });
+                $grnRefs = $bill->items->pluck('goodsReceipt.receipt_number')->filter()->unique()->values()->implode(', ');
 
-        $totalBilled = round($openPayables->sum('total_amount'), 2);
-        $totalPaid = round($openPayables->sum('paid_amount'), 2);
+                return [
+                    'id' => $bill->id,
+                    'invoice_number' => $bill->invoice_number,
+                    'vendor_invoice_number' => $bill->vendor_invoice_number,
+                    'receipt_number' => $grnRefs ?: $bill->invoice_number,
+                    'po_number' => $bill->purchaseOrder?->po_number,
+                    'purchase_order_id' => $bill->purchase_order_id,
+                    'vendor_id' => $bill->vendor_id,
+                    'vendor_name' => $bill->vendor?->company_name ?: $bill->vendor?->name,
+                    'bill_type' => $bill->bill_type,
+                    'status' => $bill->status,
+                    'invoice_date' => $invDate->toDateString(),
+                    'due_date' => $dueDate->toDateString(),
+                    'received_date' => $invDate->toDateString(),
+                    'days_open' => $daysOpen,
+                    'days_past_due' => $daysPastDue,
+                    'total_amount' => round((float) $bill->total_amount, 2),
+                    'paid_amount' => round((float) $bill->paid_amount, 2),
+                    'credited_amount' => round((float) $bill->credited_amount, 2),
+                    'due_amount' => $dueAmount,
+                ];
+            })
+            ->values();
+
+        $totalBilled = round((float) $bills->sum(fn (SupplierInvoice $b) => (float) $b->total_amount + (float) ($b->debit_adjustment_amount ?? 0)), 2);
+        $totalPaid = round((float) $bills->sum('paid_amount'), 2);
         $totalDue = round($aging['total_payable'], 2);
         $disbursementRate = ($totalBilled > 0) ? round(($totalPaid / $totalBilled) * 100, 1) : 0;
-        $dueSoon = round($aging['current'], 2);
-        $overdue = round($aging['days_31_60'] + $aging['days_61_90'] + $aging['days_90_plus'], 2);
+        $dueSoon = round((float) $openPayables->where('days_past_due', 0)->sum('due_amount'), 2);
+        $overdue = round((float) $openPayables->where('days_past_due', '>', 0)->sum('due_amount'), 2);
 
-        $recentPayments = SupplierPayment::with(['vendor', 'purchaseOrder', 'bankAccount', 'createdByUser'])
-            ->orderBy('payment_date', 'desc')
-            ->orderBy('id', 'desc')
-            ->limit(15)
+        $allPostedAdvances = SupplierPayment::where('payment_type', 'advance')
+            ->where('status', 'posted')
             ->get();
 
-        $vendors = Vendor::select('id', 'name', 'vendor_code', 'email', 'phone')->get();
+        $advances = SupplierPayment::with(['vendor', 'purchaseOrder', 'bankAccount', 'allocations.supplierInvoice', 'createdByUser'])
+            ->where('payment_type', 'advance')
+            ->orderByDesc('payment_date')
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get();
+
+        $unappliedAdvances = round((float) $allPostedAdvances->sum('unapplied_amount'), 2);
+
+        $openGrni = round((float) GoodsReceipt::where('status', 'posted')
+            ->with('items')
+            ->get()
+            ->sum(fn (GoodsReceipt $g) => $g->items->sum(fn ($i) => $i->remaining_billable_quantity * (float) $i->unit_cost)), 2);
+
+        $glApBalance = $this->computeCoaNetBalance('2010', false);
+        $glAdvanceBalance = $this->computeCoaNetBalance('1150', true);
+        $glVendorClaimsBalance = $this->computeCoaNetBalance('1155', true);
+
+        $openReturnClaims = \App\Models\PurchaseReturn::whereIn('status', ['dispatched', 'settled'])
+            ->where('unsettled_claim_amount', '>', 0)
+            ->get(['vendor_id', 'unsettled_claim_amount']);
+        $openAdjClaims = \App\Models\SupplierAdjustment::where('status', 'posted')
+            ->where('adjustment_type', 'debit_note')
+            ->where('unsettled_claim_amount', '>', 0)
+            ->get(['vendor_id', 'unsettled_claim_amount']);
+
+        $openVendorClaims = round(
+            (float) $openReturnClaims->sum('unsettled_claim_amount')
+            + (float) $openAdjClaims->sum('unsettled_claim_amount'),
+            2
+        );
+
+        $recentPayments = SupplierPayment::with(['vendor', 'purchaseOrder', 'bankAccount', 'allocations.supplierInvoice', 'journalEntry', 'createdByUser'])
+            ->orderBy('payment_date', 'desc')
+            ->orderBy('id', 'desc')
+            ->limit(30)
+            ->get();
+
+        $vendors = Vendor::select('id', 'name', 'company_name', 'vendor_code', 'email', 'phone', 'status')
+            ->orderBy('company_name')
+            ->get()
+            ->map(function (Vendor $v) use ($openPayables, $allPostedAdvances, $openReturnClaims, $openAdjClaims) {
+                $apDue = round((float) $openPayables->where('vendor_id', $v->id)->sum('due_amount'), 2);
+                $unappliedAdv = round((float) $allPostedAdvances->where('vendor_id', $v->id)->sum('unapplied_amount'), 2);
+                $vendorClaims = round(
+                    (float) $openReturnClaims->where('vendor_id', $v->id)->sum('unsettled_claim_amount')
+                    + (float) $openAdjClaims->where('vendor_id', $v->id)->sum('unsettled_claim_amount'),
+                    2
+                );
+                return [
+                    'id' => $v->id,
+                    'name' => $v->name,
+                    'company_name' => $v->company_name,
+                    'vendor_code' => $v->vendor_code,
+                    'email' => $v->email,
+                    'phone' => $v->phone,
+                    'status' => $v->status,
+                    'open_ap_due' => $apDue,
+                    'unapplied_advances' => $unappliedAdv,
+                    'open_vendor_claims' => $vendorClaims,
+                    'net_supplier_position' => round($apDue - $unappliedAdv - $vendorClaims, 2),
+                ];
+            });
 
         return response()->json([
             'success' => true,
@@ -696,6 +927,13 @@ class AdminAccountingController extends Controller
                 'disbursement_rate_percent' => $disbursementRate,
                 'due_soon' => $dueSoon,
                 'overdue' => $overdue,
+                'unapplied_advances' => $unappliedAdvances,
+                'open_grni' => $openGrni,
+                'open_vendor_claims' => $openVendorClaims,
+                'gl_ap_balance' => $glApBalance,
+                'gl_advance_balance' => $glAdvanceBalance,
+                'gl_vendor_claims_balance' => $glVendorClaimsBalance,
+                'ap_variance' => round(abs($glApBalance - $totalDue), 2),
             ],
             'aging' => [
                 'current' => round($aging['current'], 2),
@@ -704,21 +942,37 @@ class AdminAccountingController extends Controller
                 'days_90_plus' => round($aging['days_90_plus'], 2),
                 'total' => round($aging['total_payable'], 2),
             ],
-            'payables' => $openPayables->values(),
+            'payables' => $openPayables,
+            'advances' => $advances,
             'recent_payments' => $recentPayments,
             'vendors' => $vendors,
         ]);
     }
 
     /**
-     * 9. Record Supplier Payment Settle
+     * 8b. P2P End-to-End Workbench, Reconciliation & Exception Audit (Stage 5.5)
      */
-    public function recordSupplierPayment(Request $request): JsonResponse
+    public function p2pWorkbench(Request $request, \App\Services\P2PWorkbenchService $workbenchService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
+
+        $vendorId = $request->filled('vendor_id') ? (int) $request->input('vendor_id') : null;
+        $search = $request->filled('search') ? (string) $request->input('search') : null;
+
+        return response()->json($workbenchService->build($vendorId, $search));
+    }
+
+    /**
+     * 9. Record Supplier Payment Settle or Advance (Authoritative Stage 5.3 Wrapper)
+     */
+    public function recordSupplierPayment(Request $request, SupplierPaymentService $paymentService): JsonResponse
     {
         $this->checkPermission($request, 'accounting.manage');
 
         $validated = $request->validate([
             'vendor_id' => 'required|exists:vendors,id',
+            'payment_type' => 'nullable|in:bill_settlement,advance',
+            'supplier_invoice_id' => 'nullable|exists:supplier_invoices,id',
             'purchase_order_id' => 'nullable|exists:purchase_orders,id',
             'amount' => 'required|numeric|min:0.01',
             'payment_method' => 'required|string|max:50',
@@ -726,32 +980,72 @@ class AdminAccountingController extends Controller
             'payment_date' => 'required|date',
             'reference_number' => 'nullable|string|max:100',
             'notes' => 'nullable|string|max:500',
+            'auto_post' => 'nullable|boolean',
+            'requires_approval' => 'nullable|boolean',
+            'allocations' => 'nullable|array',
+            'allocations.*.supplier_invoice_id' => 'required|exists:supplier_invoices,id',
+            'allocations.*.amount' => 'required|numeric|min:0.01',
         ]);
 
-        $vendor = Vendor::findOrFail($validated['vendor_id']);
-        $paymentNumber = 'SPAY-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
+        if (empty($validated['allocations']) && !empty($validated['supplier_invoice_id'])) {
+            $validated['allocations'] = [[
+                'supplier_invoice_id' => (int) $validated['supplier_invoice_id'],
+                'amount' => round((float) $validated['amount'], 2),
+            ]];
+        }
 
-        $payment = SupplierPayment::create([
-            'payment_number' => $paymentNumber,
-            'purchase_order_id' => $validated['purchase_order_id'] ?? null,
-            'vendor_id' => $vendor->id,
-            'amount' => $validated['amount'],
-            'payment_method' => $validated['payment_method'],
-            'bank_account_id' => $validated['bank_account_id'] ?? null,
-            'payment_date' => $validated['payment_date'],
-            'reference_number' => $validated['reference_number'] ?? null,
-            'notes' => $validated['notes'] ?? null,
-            'created_by_user_id' => $request->user()?->id,
-        ]);
+        $paymentType = $validated['payment_type'] ?? (!empty($validated['allocations']) ? 'bill_settlement' : null);
+        if ($paymentType === null) {
+            return response()->json([
+                'message' => "Bill allocations are required to settle Accounts Payable (2010), or set payment_type='advance' to record a Supplier Advance (1150).",
+            ], 422);
+        }
+        $validated['payment_type'] = $paymentType;
 
-        $journalEntry = AccountingService::postSupplierPayment($payment);
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? 'suppay:' . trim((string) $rawIdemKey) : null;
 
-        return response()->json([
-            'success' => true,
-            'message' => "Payment of \${$payment->amount} to {$vendor->name} recorded successfully.",
-            'payment' => $payment->load('bankAccount', 'vendor'),
-            'journal_entry' => $journalEntry,
-        ], 201);
+        try {
+            return IdempotencyService::run(
+                $scopedIdemKey,
+                $validated,
+                function () use ($request, $validated, $paymentService) {
+                    $payment = $paymentService->create($validated, $request->user());
+                    return response()->json([
+                        'success' => true,
+                        'message' => "Payment {$payment->payment_number} (৳{$payment->amount}) recorded successfully.",
+                        'payment' => $payment,
+                        'supplier_payment' => $payment,
+                        'journal_entry' => $payment->journalEntry,
+                    ], 201);
+                },
+                $request->user()?->id
+            );
+        } catch (InvalidArgumentException|LogicException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        } catch (UniqueConstraintViolationException $e) {
+            return response()->json([
+                'message' => 'Duplicate supplier payment reference number detected for this vendor.',
+            ], 422);
+        }
+    }
+
+    private function computeCoaNetBalance(string $accountCode, bool $normalDebit = true): float
+    {
+        $coa = ChartOfAccount::where('account_code', $accountCode)->first();
+        if (!$coa) {
+            return 0.00;
+        }
+
+        $lines = JournalEntryLine::where('chart_of_account_id', $coa->id)
+            ->whereHas('journalEntry', fn ($q) => $q->where('status', 'posted'))
+            ->selectRaw('SUM(debit) as deb, SUM(credit) as cred')
+            ->first();
+
+        $deb = (float) ($lines->deb ?? 0);
+        $cred = (float) ($lines->cred ?? 0);
+
+        return $normalDebit ? round($deb - $cred, 2) : round($cred - $deb, 2);
     }
 
     /**
@@ -759,7 +1053,7 @@ class AdminAccountingController extends Controller
      */
     public function banking(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'accounting.view');
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
 
         // Always sync balances before viewing
         AccountingService::syncBankBalances();
@@ -838,287 +1132,80 @@ class AdminAccountingController extends Controller
     /**
      * 12. Formal Financial Statements (P&L, Balance Sheet, Cash Flow, Trial Balance)
      */
-    public function reports(Request $request): JsonResponse
+    public function reports(Request $request, FinancialReportingService $reportingService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'finance.reports_view');
+        [$startDate, $endDate] = $this->getDateRange($request);
+        $compare = $request->input('compare');
+
+        return response()->json($reportingService->buildStatements($startDate, $endDate, $compare));
+    }
+
+    /**
+     * 12b. General Ledger Account Activity Report (Opening -> Activity -> Running Closing Balance)
+     */
+    public function accountLedger(Request $request, FinancialReportingService $reportingService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'finance.reports_view');
+        [$startDate, $endDate] = $this->getDateRange($request);
+        $accountCode = $request->input('account_code');
+
+        return response()->json($reportingService->buildAccountLedgerActivity($accountCode, $startDate, $endDate));
+    }
+
+    /**
+     * 12c. Inventory Valuation & FIFO Profitability Report
+     */
+    public function inventoryProfitability(Request $request, FinancialReportingService $reportingService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'finance.reports_view', 'inventory.valuation');
+        [$startDate, $endDate] = $this->getDateRange($request);
+
+        return response()->json($reportingService->buildInventoryValuationAndProfitability($startDate, $endDate));
+    }
+
+    /**
+     * 12d. Expense Analytics Report (COA + Bank Attribution)
+     */
+    public function expenseAnalytics(Request $request, FinancialReportingService $reportingService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'finance.reports_view', 'expenses.view');
+        [$startDate, $endDate] = $this->getDateRange($request);
+
+        return response()->json($reportingService->buildExpenseAnalytics($startDate, $endDate));
+    }
+
+    /**
+     * 12e. Supplier P2P & AP Aging Analytics Report
+     */
+    public function supplierAnalytics(Request $request, FinancialReportingService $reportingService): JsonResponse
+    {
+        $this->checkPermission($request, 'accounting.view', 'finance.reports_view', 'procurement.view');
+        [$startDate, $endDate] = $this->getDateRange($request);
+
+        return response()->json($reportingService->buildSupplierAnalytics($startDate, $endDate));
+    }
+
+    /**
+     * 12f. Executive Management Intelligence Dashboard
+     */
+    public function executiveDashboard(Request $request, FinancialReportingService $reportingService): JsonResponse
     {
         $this->checkPermission($request, 'accounting.view', 'finance.reports_view');
         [$startDate, $endDate] = $this->getDateRange($request);
 
-        // Subquery for lines in period
-        $periodLines = JournalEntryLine::whereHas('journalEntry', function ($q) use ($startDate, $endDate) {
-            $q->where('status', 'posted')
-              ->whereBetween('entry_date', [$startDate->toDateString(), $endDate->toDateString()]);
-        });
-
-        // Subquery for cumulative lines up to endDate
-        $cumulativeLines = JournalEntryLine::whereHas('journalEntry', function ($q) use ($endDate) {
-            $q->where('status', 'posted')
-              ->where('entry_date', '<=', $endDate->toDateString());
-        });
-
-        // ----------------------------------------------------
-        // STATEMENT 1: PROFIT & LOSS (INCOME STATEMENT)
-        // ----------------------------------------------------
-        $revenueDetails = (clone $periodLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'revenue')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.credit) as gross_credit, SUM(journal_entry_lines.debit) as contra_debit')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->orderBy('chart_of_accounts.account_code')
-            ->get()
-            ->map(function ($row) {
-                $net = (float) $row->gross_credit - (float) $row->contra_debit;
-                return [
-                    'code' => $row->account_code,
-                    'name' => $row->account_name,
-                    'amount' => round($net, 2),
-                ];
-            });
-
-        $totalOperatingRevenue = (float) $revenueDetails->sum('amount');
-
-        $cogsDetails = (clone $periodLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'cogs')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.debit - journal_entry_lines.credit) as net_cogs')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->orderBy('chart_of_accounts.account_code')
-            ->get()
-            ->map(fn($row) => [
-                'code' => $row->account_code,
-                'name' => $row->account_name,
-                'amount' => round(max(0, (float) $row->net_cogs), 2),
-            ]);
-
-        $totalCogs = (float) $cogsDetails->sum('amount');
-        $grossProfit = $totalOperatingRevenue - $totalCogs;
-        $grossProfitMargin = $totalOperatingRevenue > 0 ? round(($grossProfit / $totalOperatingRevenue) * 100, 2) : 0;
-
-        $expenseDetails = (clone $periodLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'expense')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.debit - journal_entry_lines.credit) as net_expense')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->orderBy('chart_of_accounts.account_code')
-            ->get()
-            ->map(fn($row) => [
-                'code' => $row->account_code,
-                'name' => $row->account_name,
-                'amount' => round(max(0, (float) $row->net_expense), 2),
-            ]);
-
-        $totalOperatingExpenses = (float) $expenseDetails->sum('amount');
-        $netIncome = $grossProfit - $totalOperatingExpenses;
-        $netIncomeMargin = $totalOperatingRevenue > 0 ? round(($netIncome / $totalOperatingRevenue) * 100, 2) : 0;
-
-        $incomeStatement = [
-            'revenue_lines' => $revenueDetails,
-            'total_revenue' => round($totalOperatingRevenue, 2),
-            'cogs_lines' => $cogsDetails,
-            'total_cogs' => round($totalCogs, 2),
-            'gross_profit' => round($grossProfit, 2),
-            'gross_margin_percent' => $grossProfitMargin,
-            'expense_lines' => $expenseDetails,
-            'total_expenses' => round($totalOperatingExpenses, 2),
-            'net_income' => round($netIncome, 2),
-            'net_margin_percent' => $netIncomeMargin,
-        ];
-
-        // ----------------------------------------------------
-        // STATEMENT 2: BALANCE SHEET (POSITION AS OF END DATE)
-        // ----------------------------------------------------
-        $assetDetails = (clone $cumulativeLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'asset')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.debit - journal_entry_lines.credit) as net_balance')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->orderBy('chart_of_accounts.account_code')
-            ->get()
-            ->map(fn($row) => [
-                'code' => $row->account_code,
-                'name' => $row->account_name,
-                'amount' => round((float) $row->net_balance, 2),
-            ]);
-        $totalAssets = (float) $assetDetails->sum('amount');
-
-        $liabilityDetails = (clone $cumulativeLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'liability')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.credit - journal_entry_lines.debit) as net_balance')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->orderBy('chart_of_accounts.account_code')
-            ->get()
-            ->map(fn($row) => [
-                'code' => $row->account_code,
-                'name' => $row->account_name,
-                'amount' => round((float) $row->net_balance, 2),
-            ]);
-        $totalLiabilities = (float) $liabilityDetails->sum('amount');
-
-        // Equity = Contributed Capital + Cumulative Retained Earnings (all historical revenue - historical cogs - historical expense)
-        $equityAccounts = (clone $cumulativeLines)
-            ->join('chart_of_accounts', 'journal_entry_lines.chart_of_account_id', '=', 'chart_of_accounts.id')
-            ->where('chart_of_accounts.account_type', 'equity')
-            ->select('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->selectRaw('SUM(journal_entry_lines.credit - journal_entry_lines.debit) as net_balance')
-            ->groupBy('chart_of_accounts.account_code', 'chart_of_accounts.account_name')
-            ->get()
-            ->map(fn($row) => [
-                'code' => $row->account_code,
-                'name' => $row->account_name,
-                'amount' => round((float) $row->net_balance, 2),
-            ]);
-
-        // Cumulative Net Income (Retained Earnings)
-        $historicalRev = (float) (clone $cumulativeLines)->whereHas('account', fn($q) => $q->where('account_type', 'revenue'))->selectRaw('SUM(credit - debit) as net')->value('net');
-        $historicalCogs = (float) (clone $cumulativeLines)->whereHas('account', fn($q) => $q->where('account_type', 'cogs'))->selectRaw('SUM(debit - credit) as net')->value('net');
-        $historicalExp = (float) (clone $cumulativeLines)->whereHas('account', fn($q) => $q->where('account_type', 'expense'))->selectRaw('SUM(debit - credit) as net')->value('net');
-        $cumulativeRetainedEarnings = $historicalRev - $historicalCogs - $historicalExp;
-
-        $equityLines = $equityAccounts->toArray();
-        $equityLines[] = [
-            'code' => '3020',
-            'name' => 'Retained Earnings (Cumulative Net Profit)',
-            'amount' => round($cumulativeRetainedEarnings, 2),
-        ];
-
-        $totalEquity = array_sum(array_column($equityLines, 'amount'));
-        $accountingEquationCheck = round($totalAssets, 2) === round($totalLiabilities + $totalEquity, 2);
-
-        $balanceSheet = [
-            'as_of_date' => $endDate->toDateString(),
-            'assets' => $assetDetails,
-            'total_assets' => round($totalAssets, 2),
-            'liabilities' => $liabilityDetails,
-            'total_liabilities' => round($totalLiabilities, 2),
-            'equity' => $equityLines,
-            'total_equity' => round($totalEquity, 2),
-            'total_liabilities_and_equity' => round($totalLiabilities + $totalEquity, 2),
-            'is_balanced' => $accountingEquationCheck,
-        ];
-
-        // ----------------------------------------------------
-        // STATEMENT 3: CASH FLOW STATEMENT (DIRECT METHOD)
-        // ----------------------------------------------------
-        $cashAccounts = ChartOfAccount::whereIn('account_code', ['1010', '1020', '1030'])->pluck('id');
-
-        // Cash inflows from customers
-        $cashFromCustomers = (float) (clone $periodLines)
-            ->whereIn('chart_of_account_id', $cashAccounts)
-            ->whereHas('journalEntry', fn($q) => $q->whereIn('reference_type', ['Order', 'CustomerPayment']))
-            ->sum('debit');
-
-        // Cash paid for procurement / suppliers
-        $cashPaidSuppliers = (float) (clone $periodLines)
-            ->whereIn('chart_of_account_id', $cashAccounts)
-            ->whereHas('journalEntry', fn($q) => $q->where('reference_type', 'SupplierPayment'))
-            ->sum('credit');
-
-        // Cash paid for operating expenses
-        $cashPaidExpenses = (float) (clone $periodLines)
-            ->whereIn('chart_of_account_id', $cashAccounts)
-            ->whereHas('journalEntry', fn($q) => $q->where('reference_type', 'Expense'))
-            ->sum('credit');
-
-        $netOperatingCashFlow = $cashFromCustomers - $cashPaidSuppliers - $cashPaidExpenses;
-
-        // Opening cash as of startDate
-        $openingCashLine = JournalEntryLine::whereHas('journalEntry', function ($q) use ($startDate) {
-            $q->where('status', 'posted')
-              ->where('entry_date', '<', $startDate->toDateString());
-        })
-        ->whereIn('chart_of_account_id', $cashAccounts)
-        ->selectRaw('SUM(debit - credit) as bal')
-        ->first();
-        $openingCash = (float) ($openingCashLine->bal ?? 0);
-        $closingCash = $openingCash + $netOperatingCashFlow;
-
-        $cashFlowStatement = [
-            'cash_from_customers' => round($cashFromCustomers, 2),
-            'cash_paid_suppliers' => round($cashPaidSuppliers, 2),
-            'cash_paid_expenses' => round($cashPaidExpenses, 2),
-            'net_operating_cash_flow' => round($netOperatingCashFlow, 2),
-            'opening_cash_balance' => round($openingCash, 2),
-            'closing_cash_balance' => round($closingCash, 2),
-        ];
-
-        // ----------------------------------------------------
-        // STATEMENT 4: TRIAL BALANCE
-        // ----------------------------------------------------
-        $trialBalanceAccounts = ChartOfAccount::orderBy('account_code', 'asc')->get()->map(function ($account) use ($cumulativeLines) {
-            $lines = (clone $cumulativeLines)->where('chart_of_account_id', $account->id)
-                ->selectRaw('SUM(debit) as total_debit, SUM(credit) as total_credit')
-                ->first();
-
-            $debit = (float) ($lines->total_debit ?? 0);
-            $credit = (float) ($lines->total_credit ?? 0);
-
-            // Calculate net debit / credit ending balance
-            $netDebit = 0.00;
-            $netCredit = 0.00;
-
-            if ($account->isNormalDebit()) {
-                $bal = $debit - $credit;
-                if ($bal >= 0) {
-                    $netDebit = $bal;
-                } else {
-                    $netCredit = abs($bal);
-                }
-            } else {
-                $bal = $credit - $debit;
-                if ($bal >= 0) {
-                    $netCredit = $bal;
-                } else {
-                    $netDebit = abs($bal);
-                }
-            }
-
-            return [
-                'code' => $account->account_code,
-                'name' => $account->account_name,
-                'type' => $account->account_type,
-                'total_debit' => round($debit, 2),
-                'total_credit' => round($credit, 2),
-                'ending_debit' => round($netDebit, 2),
-                'ending_credit' => round($netCredit, 2),
-            ];
-        })->filter(fn($a) => $a['total_debit'] > 0 || $a['total_credit'] > 0)->values();
-
-        $totalTbDebit = (float) $trialBalanceAccounts->sum('ending_debit');
-        $totalTbCredit = (float) $trialBalanceAccounts->sum('ending_credit');
-
-        $trialBalance = [
-            'accounts' => $trialBalanceAccounts,
-            'total_debit' => round($totalTbDebit, 2),
-            'total_credit' => round($totalTbCredit, 2),
-            'is_balanced' => round($totalTbDebit, 2) === round($totalTbCredit, 2),
-        ];
-
-        return response()->json([
-            'success' => true,
-            'period' => [
-                'from' => $startDate->toDateString(),
-                'to' => $endDate->toDateString(),
-            ],
-            'income_statement' => $incomeStatement,
-            'balance_sheet' => $balanceSheet,
-            'cash_flow' => $cashFlowStatement,
-            'trial_balance' => $trialBalance,
-        ]);
+        return response()->json($reportingService->buildExecutiveDashboard($startDate, $endDate));
     }
 
     /**
      * 13. Export Financial Statement or Ledger to CSV
      */
-    public function export(Request $request): StreamedResponse
+    public function export(Request $request, FinancialReportingService $reportingService): StreamedResponse
     {
         $this->checkPermission($request, 'accounting.view', 'finance.reports_view');
 
         $reportType = $request->input('type', 'trial_balance');
+        [$startDate, $endDate] = $this->getDateRange($request);
         $fileName = "accounting-{$reportType}-" . date('Y-m-d') . ".csv";
 
         $headers = [
@@ -1129,53 +1216,100 @@ class AdminAccountingController extends Controller
             'Expires' => '0',
         ];
 
-        return response()->stream(function () use ($reportType, $request) {
+        return response()->stream(function () use ($reportType, $startDate, $endDate, $reportingService) {
             $handle = fopen('php://output', 'w');
             // Write UTF-8 BOM for Excel compatibility
             fprintf($handle, chr(0xEF) . chr(0xBB) . chr(0xBF));
 
             if ($reportType === 'ledger') {
-                fputcsv($handle, ['Entry #', 'Date', 'Type', 'Reference #', 'Narration', 'Account Code', 'Account Name', 'Debit ($)', 'Credit ($)', 'Memo']);
+                fputcsv($handle, ['Entry #', 'Date', 'Type', 'Reference #', 'Narration', 'Account Code', 'Account Name', 'Debit', 'Credit', 'Memo']);
                 JournalEntryLine::with(['journalEntry', 'account'])
-                    ->chunk(100, function ($lines) use ($handle) {
+                    ->whereHas('journalEntry', function ($q) use ($startDate, $endDate) {
+                        $q->where('status', 'posted')
+                            ->whereBetween('entry_date', [$startDate->toDateString(), $endDate->toDateString()]);
+                    })
+                    ->orderBy('id')
+                    ->chunk(200, function ($lines) use ($handle) {
                         foreach ($lines as $line) {
                             fputcsv($handle, [
-                                $line->journalEntry?->entry_number,
-                                $line->journalEntry?->entry_date?->toDateString(),
-                                $line->journalEntry?->reference_type,
-                                $line->journalEntry?->reference_number,
-                                $line->journalEntry?->narration,
-                                $line->account?->account_code,
-                                $line->account?->account_name,
-                                number_format($line->debit, 2, '.', ''),
-                                number_format($line->credit, 2, '.', ''),
-                                $line->memo,
+                                CsvSanitizer::sanitize($line->journalEntry?->entry_number),
+                                CsvSanitizer::sanitize($line->journalEntry?->entry_date?->toDateString()),
+                                CsvSanitizer::sanitize($line->journalEntry?->reference_type),
+                                CsvSanitizer::sanitize($line->journalEntry?->reference_number),
+                                CsvSanitizer::sanitize($line->journalEntry?->narration),
+                                CsvSanitizer::sanitize($line->account?->account_code),
+                                CsvSanitizer::sanitize($line->account?->account_name),
+                                number_format((float) $line->debit, 2, '.', ''),
+                                number_format((float) $line->credit, 2, '.', ''),
+                                CsvSanitizer::sanitize($line->memo),
                             ]);
                         }
                     });
-            } else {
-                // Default: Trial Balance
-                fputcsv($handle, ['Account Code', 'Account Name', 'Classification', 'Debit ($)', 'Credit ($)']);
-                $accounts = ChartOfAccount::orderBy('account_code', 'asc')->get();
-                $totDeb = 0;
-                $totCred = 0;
-                foreach ($accounts as $acc) {
-                    $bal = $acc->balance;
-                    $deb = $acc->isNormalDebit() ? max(0, $bal) : 0;
-                    $cred = !$acc->isNormalDebit() ? max(0, $bal) : 0;
-                    if ($deb > 0 || $cred > 0) {
-                        $totDeb += $deb;
-                        $totCred += $cred;
+            } elseif ($reportType === 'account_ledger') {
+                $ledgerData = $reportingService->buildAccountLedgerActivity($request->input('account_code'), $startDate, $endDate);
+                if (!empty($ledgerData['account_detail'])) {
+                    $detail = $ledgerData['account_detail'];
+                    fputcsv($handle, ['Account', "{$detail['account_code']} - {$detail['account_name']}", 'Opening Balance', number_format((float) $detail['opening_balance'], 2, '.', ''), 'Closing Balance', number_format((float) $detail['closing_balance'], 2, '.', '')]);
+                    fputcsv($handle, ['Date', 'Entry #', 'Ref Type', 'Ref #', 'Narration', 'Debit', 'Credit', 'Running Balance']);
+                    foreach ($detail['transactions'] as $txn) {
                         fputcsv($handle, [
-                            $acc->account_code,
-                            $acc->account_name,
-                            ucfirst($acc->account_type),
-                            number_format($deb, 2, '.', ''),
-                            number_format($cred, 2, '.', ''),
+                            CsvSanitizer::sanitize($txn['entry_date']),
+                            CsvSanitizer::sanitize($txn['entry_number']),
+                            CsvSanitizer::sanitize($txn['reference_type']),
+                            CsvSanitizer::sanitize($txn['reference_number']),
+                            CsvSanitizer::sanitize($txn['narration']),
+                            number_format((float) $txn['debit'], 2, '.', ''),
+                            number_format((float) $txn['credit'], 2, '.', ''),
+                            number_format((float) $txn['running_balance'], 2, '.', ''),
+                        ]);
+                    }
+                } else {
+                    fputcsv($handle, ['Code', 'Account Name', 'Type', 'Opening', 'Period Debit', 'Period Credit', 'Closing']);
+                    foreach ($ledgerData['accounts_summary'] as $row) {
+                        fputcsv($handle, [
+                            CsvSanitizer::sanitize($row['code']),
+                            CsvSanitizer::sanitize($row['name']),
+                            CsvSanitizer::sanitize(ucfirst((string) $row['type'])),
+                            number_format((float) $row['opening_balance'], 2, '.', ''),
+                            number_format((float) $row['period_debit'], 2, '.', ''),
+                            number_format((float) $row['period_credit'], 2, '.', ''),
+                            number_format((float) $row['closing_balance'], 2, '.', ''),
                         ]);
                     }
                 }
-                fputcsv($handle, ['TOTAL', '', '', number_format($totDeb, 2, '.', ''), number_format($totCred, 2, '.', '')]);
+            } elseif ($reportType === 'income_statement') {
+                $pnl = $reportingService->buildStatements($startDate, $endDate)['income_statement'];
+                fputcsv($handle, ['Section', 'Code', 'Account Name', 'Amount']);
+                foreach ($pnl['revenue_lines'] as $r) {
+                    fputcsv($handle, ['Revenue', CsvSanitizer::sanitize($r['code']), CsvSanitizer::sanitize($r['name']), number_format((float) $r['amount'], 2, '.', '')]);
+                }
+                foreach ($pnl['cogs_lines'] as $c) {
+                    fputcsv($handle, ['COGS', CsvSanitizer::sanitize($c['code']), CsvSanitizer::sanitize($c['name']), number_format((float) $c['amount'], 2, '.', '')]);
+                }
+                foreach ($pnl['expense_lines'] as $e) {
+                    fputcsv($handle, ['Expense', CsvSanitizer::sanitize($e['code']), CsvSanitizer::sanitize($e['name']), number_format((float) $e['amount'], 2, '.', '')]);
+                }
+                fputcsv($handle, ['Net Income', '', '', number_format((float) $pnl['net_income'], 2, '.', '')]);
+            } else {
+                $statements = $reportingService->buildStatements($startDate, $endDate);
+                $tb = $statements['trial_balance'];
+                fputcsv($handle, ['Account Code', 'Account Name', 'Classification', 'Debit', 'Credit']);
+                foreach ($tb['accounts'] as $acc) {
+                    fputcsv($handle, [
+                        CsvSanitizer::sanitize($acc['code']),
+                        CsvSanitizer::sanitize($acc['name']),
+                        CsvSanitizer::sanitize(ucfirst((string) $acc['type'])),
+                        number_format((float) $acc['ending_debit'], 2, '.', ''),
+                        number_format((float) $acc['ending_credit'], 2, '.', ''),
+                    ]);
+                }
+                fputcsv($handle, [
+                    'TOTAL',
+                    '',
+                    '',
+                    number_format((float) $tb['total_debit'], 2, '.', ''),
+                    number_format((float) $tb['total_credit'], 2, '.', ''),
+                ]);
             }
 
             fclose($handle);

@@ -6,10 +6,12 @@ use App\Models\Category;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\Order;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class OrderCheckoutIntegrationTest extends TestCase
 {
+    use DatabaseTransactions;
     public function test_checkout_successfully_creates_order_and_decrements_stock(): void
     {
         $category = Category::factory()->create();

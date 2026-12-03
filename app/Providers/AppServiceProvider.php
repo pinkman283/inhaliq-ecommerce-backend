@@ -34,7 +34,6 @@ class AppServiceProvider extends ServiceProvider
         // 0. Double-Entry Accounting Event Observers
         \App\Models\Order::observe(\App\Observers\OrderObserver::class);
         \App\Models\OrderPayment::observe(\App\Observers\OrderPaymentObserver::class);
-        \App\Models\GoodsReceipt::observe(\App\Observers\GoodsReceiptObserver::class);
         \App\Models\Expense::observe(\App\Observers\ExpenseObserver::class);
 
         // 1. Customer Authentication Rate Limiter (3-Tier Defense: Composite + Target Account + IP Spray Ceiling)

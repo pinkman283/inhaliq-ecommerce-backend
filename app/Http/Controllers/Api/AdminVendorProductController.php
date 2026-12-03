@@ -69,6 +69,10 @@ class AdminVendorProductController extends Controller
             ], 422);
         }
 
+        if (empty($validated['currency'])) {
+            $validated['currency'] = 'BDT';
+        }
+
         $vendorProduct = VendorProduct::create($validated);
 
         // Record initial price history entry
@@ -87,7 +91,7 @@ class AdminVendorProductController extends Controller
             'vendor_product.created',
             'VendorProduct',
             $vendorProduct->id,
-            "Linked product #{$vendorProduct->product_id} to vendor #{$vendorProduct->vendor_id} at purchase price \${$vendorProduct->purchase_price}.",
+            "Linked product #{$vendorProduct->product_id} to vendor #{$vendorProduct->vendor_id} at purchase price ৳{$vendorProduct->purchase_price}.",
             null,
             $vendorProduct->toArray()
         );
@@ -129,7 +133,7 @@ class AdminVendorProductController extends Controller
                 'price' => $newPrice,
                 'effective_date' => now()->toDateString(),
                 'changed_by_user_id' => $request->user()->id,
-                'notes' => $validated['notes'] ?? "Purchase price updated from \${$oldPrice} to \${$newPrice}.",
+                'notes' => $validated['notes'] ?? "Purchase price updated from ৳{$oldPrice} to ৳{$newPrice}.",
             ]);
         }
 

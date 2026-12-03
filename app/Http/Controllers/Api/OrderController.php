@@ -5,16 +5,21 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Coupon;
 use App\Models\Order;
+use App\Models\OrderAccessToken;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Models\SalesInvoice;
 use App\Models\User;
 use App\Services\AccountingService;
+use App\Services\GuestOrderAccessService;
 use App\Services\IdempotencyService;
+use App\Services\OrderAttributionService;
 use App\Services\OrderReturnService;
 use App\Services\OrderTimelineService;
 use App\Services\Payment\PaymentManager;
 use App\Services\PromotionEngine;
+use App\Services\SalesInvoiceService;
 use App\Services\ShippingZoneResolver;
 use App\Services\StoreCreditService;
 use Illuminate\Http\JsonResponse;
@@ -30,7 +35,7 @@ class OrderController extends Controller
         
         // Strictly scoped to authenticated customer orders
         $query = Order::where('user_id', $user->id)
-            ->with('items')
+            ->with(['items', 'salesInvoice'])
             ->latest();
 
         if ($request->boolean('all')) {
@@ -41,39 +46,120 @@ class OrderController extends Controller
         return response()->json($query->paginate($perPage));
     }
 
-    public function show(Request $request, string $orderNumber): JsonResponse
+    public function show(Request $request, string $orderNumber, GuestOrderAccessService $guestAccess): JsonResponse
     {
-        $user = auth('sanctum')->user() ?? $request->user();
-
         $order = Order::where('order_number', $orderNumber)
-            ->with(['items', 'user'])
+            ->with(['items', 'user', 'salesInvoice'])
             ->firstOrFail();
 
-        // 1. Staff and administrators have authorized access
-        if ($user && $user->isStaffOrAdmin()) {
-            return response()->json($order);
-        }
-
-        // 2. Authenticated account owner check
-        if ($user && ($order->user_id === $user->id || strtolower(trim($order->customer_email)) === strtolower(trim($user->email)))) {
-            return response()->json($order);
-        }
-
-        // 3. Unauthenticated / guest access: require verification via email or phone to prevent mass PII scraping / IDOR
-        $providedEmail = strtolower(trim($request->query('email', $request->input('email', ''))));
-        $providedPhone = preg_replace('/\D/', '', (string) $request->query('phone', $request->input('phone', '')));
-        $orderPhone = preg_replace('/\D/', '', (string) ($order->customer_phone ?? ''));
-
-        $isVerifiedGuest = (!empty($providedEmail) && strtolower(trim($order->customer_email)) === $providedEmail)
-            || (!empty($providedPhone) && !empty($orderPhone) && $orderPhone === $providedPhone);
-
-        if ($isVerifiedGuest) {
+        if ($this->hasOrderAccess($request, $order, OrderAccessToken::SCOPE_ORDER_AND_INVOICE, $guestAccess)) {
             return response()->json($order);
         }
 
         return response()->json([
-            'message' => 'Access Denied: Customer verification required to view order details. Please provide verified email or phone.',
+            'message' => 'Access Denied: Authenticated account ownership or a valid guest access token is required to view order details.',
         ], 403);
+    }
+
+    /**
+     * Customer-facing persisted invoice payload (read-only: never issues invoices or posts ledger entries).
+     */
+    public function invoice(
+        Request $request,
+        string $orderNumber,
+        SalesInvoiceService $salesInvoiceService,
+        GuestOrderAccessService $guestAccess
+    ): JsonResponse {
+        $order = Order::where('order_number', $orderNumber)
+            ->with([
+                'items.product',
+                'items.variant',
+                'user',
+                'cashierUser',
+                'posRegisterSession.posRegister',
+                'latestShipment',
+                'salesInvoice.items',
+            ])
+            ->firstOrFail();
+
+        if (!$this->hasOrderAccess($request, $order, OrderAccessToken::SCOPE_INVOICE, $guestAccess)) {
+            return response()->json([
+                'message' => 'Access Denied: Authenticated account ownership or a valid guest access token is required to view this invoice.',
+            ], 403);
+        }
+
+        $invoice = $order->salesInvoice;
+        if (!$invoice || !$invoice->invoice_number || $invoice->status === SalesInvoice::STATUS_DRAFT) {
+            return response()->json([
+                'message' => 'An official invoice has not been issued for this order yet.',
+            ], 404);
+        }
+
+        return response()->json($salesInvoiceService->buildInvoicePayload($order, $invoice));
+    }
+
+    /**
+     * Re-issue and email a fresh time-limited guest access link without exposing order existence or PII in response.
+     */
+    public function requestGuestAccess(
+        Request $request,
+        string $orderNumber,
+        GuestOrderAccessService $guestAccess
+    ): JsonResponse {
+        $validated = $request->validate([
+            'email' => 'required|email|max:255',
+        ]);
+
+        $order = Order::where('order_number', $orderNumber)->first();
+        if (
+            $order
+            && !empty($order->customer_email)
+            && hash_equals(strtolower(trim((string) $order->customer_email)), strtolower(trim($validated['email'])))
+            && filter_var($order->customer_email, FILTER_VALIDATE_EMAIL)
+        ) {
+            $issued = $guestAccess->issueTokenForOrder($order, OrderAccessToken::SCOPE_ORDER_AND_INVOICE, 7);
+            \App\Services\MailService::sendOrderConfirmation($order, $issued['raw_token']);
+        }
+
+        return response()->json([
+            'message' => 'If an order matches the provided details, a secure access link has been sent to the registered email address.',
+        ]);
+    }
+
+    private function hasOrderAccess(
+        Request $request,
+        Order $order,
+        string $requiredScope = OrderAccessToken::SCOPE_INVOICE,
+        ?GuestOrderAccessService $guestAccess = null
+    ): bool {
+        $user = auth('sanctum')->user() ?? $request->user();
+
+        if ($user) {
+            if (!$user->isActive()) {
+                return false;
+            }
+
+            if ($user->isStaffOrAdmin()) {
+                if ($user->hasPermission('orders.view') || $user->hasPermission('orders.manage')) {
+                    return true;
+                }
+                // Restricted staff who personally placed this order still have owner access
+            }
+
+            $userEmail = strtolower(trim((string) ($user->email ?? '')));
+            $orderEmail = strtolower(trim((string) ($order->customer_email ?? '')));
+            if ($order->user_id === $user->id || ($userEmail !== '' && $orderEmail !== '' && $userEmail === $orderEmail)) {
+                return true;
+            }
+        }
+
+        $headerToken = $request->header('X-Order-Access-Token');
+        if (!empty($headerToken)) {
+            $service = $guestAccess ?? app(GuestOrderAccessService::class);
+            return $service->verifyToken($order, (string) $headerToken, $requiredScope) !== null;
+        }
+
+        return false;
     }
 
     public function track(string $orderNumber): JsonResponse
@@ -135,8 +221,9 @@ class OrderController extends Controller
 
         $idempotencyKey = $request->header('X-Idempotency-Key') ?? $request->input('idempotency_key');
         $user = $request->user('sanctum');
+        $fingerprintPayload = collect($request->all())->except(['idempotency_key'])->all();
 
-        return IdempotencyService::run($idempotencyKey, $request->all(), function () use ($request, $user, $clientIp) {
+        return IdempotencyService::run($idempotencyKey, $fingerprintPayload, function () use ($request, $user, $clientIp) {
             $validated = $request->validate([
                 'customer_name' => 'required|string|max:255',
                 'customer_email' => 'required|email|max:255',
@@ -171,6 +258,12 @@ class OrderController extends Controller
                 'claimed_coupon_id' => 'nullable|integer',
                 'use_store_credit' => 'nullable|boolean',
                 'store_credit_amount' => 'nullable|numeric|min:0',
+                'utm_source' => 'nullable|string|max:100',
+                'utm_medium' => 'nullable|string|max:100',
+                'utm_campaign' => 'nullable|string|max:100',
+                'referrer' => 'nullable|string|max:500',
+                'fbclid' => 'nullable|string|max:120',
+                'gclid' => 'nullable|string|max:120',
                 'items' => 'required|array|min:1',
                 'items.*.product_id' => 'required|exists:products,id',
                 'items.*.variant_id' => 'nullable|exists:product_variants,id',
@@ -219,7 +312,8 @@ class OrderController extends Controller
                 }
             }
 
-            $result = DB::transaction(function () use ($request, $validated, $customerRecord, $clientIp, $paymentProvider, $canonicalPaymentMethod, $user) {
+            try {
+                $result = DB::transaction(function () use ($request, $validated, $customerRecord, $clientIp, $paymentProvider, $canonicalPaymentMethod, $user) {
                 $subtotal = 0.00;
                 $itemsToCreate = [];
 
@@ -331,12 +425,14 @@ class OrderController extends Controller
                 $total = $eval['grand_total'];
                 $primaryPromoId = $eval['applied_promotions'][0]['promotion_id'] ?? null;
 
-                $orderNumber = 'ORD-' . date('Y') . '-' . strtoupper(Str::random(6));
+                $orderNumber = \App\Services\DocumentSequenceService::nextOrderNumber();
+                $attribution = OrderAttributionService::resolveFromRequest($request, $validated, 'web');
 
                 $order = Order::create([
                     'user_id' => $customerRecord->id,
                     'order_number' => $orderNumber,
                     'order_source' => 'online',
+                    ...$attribution,
                     'customer_name' => $validated['customer_name'],
                     'customer_email' => $validated['customer_email'],
                     'customer_phone' => $validated['customer_phone'] ?? null,
@@ -406,32 +502,34 @@ class OrderController extends Controller
                     $order->items()->create($item);
                 }
 
+                // Persist immutable SalesInvoice snapshot 1:1 with order
+                app(\App\Services\SalesInvoiceService::class)->issueForOrder($order, $customerRecord->id);
+
                 // Log IP record
                 \App\Models\CustomerIpLog::record($customerRecord, $clientIp, 'order_created', $order->id);
 
-                // Execute FIFO Costing Layer Consumption & Compute COGS
-                try {
-                    $order = \App\Services\InventoryCostingService::fulfillOrderAndComputeCogs($order);
-                } catch (\Throwable $costingEx) {
-                    \Illuminate\Support\Facades\Log::warning("Inventory costing computation deferred for Order #{$order->order_number}: " . $costingEx->getMessage(), [
-                        'exception' => $costingEx,
-                    ]);
-                }
+                // Execute FIFO Costing Layer Consumption & Compute COGS (atomic: halts uncosted SKUs and rolls back order)
+                $order = \App\Services\InventoryCostingService::fulfillOrderAndComputeCogs($order);
 
-                // Post Real Double-Entry Sale Journal Entry to General Ledger
-                try {
-                    \App\Services\AccountingService::postOrderSale($order);
-                } catch (\Throwable $acctEx) {
-                    \Illuminate\Support\Facades\Log::error("Accounting journal entry failed for Order #{$order->order_number}: " . $acctEx->getMessage(), [
-                        'exception' => $acctEx,
-                    ]);
-                }
+                // Post Real Double-Entry Sale Journal Entry to General Ledger (atomic for paid/POS/store-credit orders)
+                \App\Services\AccountingService::postOrderSale($order);
 
-                return $order->load('items');
+                return $order->load(['items', 'salesInvoice']);
             });
+            } catch (\RuntimeException | \InvalidArgumentException | \LogicException $e) {
+                return response()->json([
+                    'message' => $e->getMessage(),
+                ], 422);
+            }
+
+            $guestAccessData = app(GuestOrderAccessService::class)->issueTokenForOrder(
+                $result,
+                OrderAccessToken::SCOPE_ORDER_AND_INVOICE
+            );
+            $guestAccessToken = $guestAccessData['raw_token'];
 
             // Post-transaction operational tasks deferred to run asynchronously after response is sent
-            defer(function () use ($customerRecord, $result) {
+            defer(function () use ($customerRecord, $result, $guestAccessToken) {
                 try {
                     \App\Services\CustomerRiskService::calculateCustomerRisk($customerRecord);
                 } catch (\Throwable $e) {
@@ -460,7 +558,7 @@ class OrderController extends Controller
 
                 // Customer confirmation & administrative alerts (outside transaction to prevent lock queueing)
                 try {
-                    \App\Services\CustomerNotificationService::sendOrderConfirmation($result);
+                    \App\Services\CustomerNotificationService::sendOrderConfirmation($result, $guestAccessToken);
                 } catch (\Throwable $e) {
                     \Illuminate\Support\Facades\Log::warning("Order confirmation notification deferred: " . $e->getMessage());
                 }
@@ -475,6 +573,7 @@ class OrderController extends Controller
             return response()->json([
                 'message' => 'Order created successfully',
                 'order' => $result,
+                'guest_access_token' => $guestAccessToken,
             ], 201);
         }, $user?->id);
     }
@@ -556,24 +655,19 @@ class OrderController extends Controller
         try {
             $cancelledOrder = DB::transaction(function () use ($order, $user) {
                 // Strict row lock on order to prevent concurrent double-cancellation / double-refund races
-                $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+                $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->with('items.costLayers')->firstOrFail();
                 if ($lockedOrder->order_status !== 'pending') {
                     throw new \InvalidArgumentException("Order #{$lockedOrder->order_number} cannot be cancelled because it is already {$lockedOrder->order_status}.");
                 }
 
-                // 1. Restore product & variant inventory
-                foreach ($lockedOrder->items as $item) {
-                    if ($item->variant_id) {
-                        $variant = ProductVariant::where('id', $item->variant_id)->lockForUpdate()->first();
-                        if ($variant) {
-                            $variant->increment('stock_quantity', $item->quantity);
-                        }
-                    }
-                    $product = Product::where('id', $item->product_id)->lockForUpdate()->first();
-                    if ($product) {
-                        $product->increment('stock_quantity', $item->quantity);
-                    }
+                if (\App\Models\RefundAdjustment::where('order_id', $lockedOrder->id)
+                    ->whereIn('status', ['draft', 'pending_approval'])
+                    ->exists()) {
+                    throw new \InvalidArgumentException("Order #{$lockedOrder->order_number} has open refund adjustment drafts that must be resolved before cancellation.");
                 }
+
+                // 1. Restore product & variant inventory via authoritative FIFO layer + InventoryMovement ledger (idempotent)
+                app(OrderReturnService::class)->restoreOrderInventory($lockedOrder, 'cancellation', $user);
 
                 // 2. Reverse Promotions & Coupons
                 PromotionEngine::reverseOrderRedemptions($lockedOrder, "Order cancelled by customer {$user->name}");
@@ -586,15 +680,25 @@ class OrderController extends Controller
                     );
                 }
 
-                // 4. Post Accounting Cancellation
-                try {
-                    AccountingService::postOrderCancellation($lockedOrder);
-                } catch (\Throwable $e) {
-                    \Illuminate\Support\Facades\Log::warning("Accounting cancellation post deferred: " . $e->getMessage());
-                }
+                // 4. Post Accounting Cancellation (fail closed inside transaction if GL posting fails)
+                AccountingService::postOrderCancellation($lockedOrder);
 
-                // 5. Update Status
+                // 5. Preserve cancelled invoice history & Update Status
+                app(\App\Services\SalesInvoiceService::class)->cancelForOrder(
+                    $lockedOrder,
+                    "Order cancelled by customer {$user->name}"
+                );
                 $lockedOrder->update(['order_status' => 'cancelled']);
+
+                \App\Models\AuditLog::log(
+                    $user,
+                    'order.cancelled_by_customer',
+                    'Order',
+                    $lockedOrder->id,
+                    "Customer {$user->name} cancelled Order #{$lockedOrder->order_number}. Inventory, store credit, invoice, and GL cancellation entries updated.",
+                    ['order_status' => 'pending'],
+                    ['order_status' => 'cancelled']
+                );
 
                 return $lockedOrder;
             });
@@ -618,7 +722,7 @@ class OrderController extends Controller
                 'order_status' => 'cancelled',
                 'order' => $cancelledOrder->fresh(['items']),
             ]);
-        } catch (\InvalidArgumentException $e) {
+        } catch (\InvalidArgumentException | \LogicException | \RuntimeException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),

@@ -9,6 +9,8 @@ use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\Setting;
+use App\Services\DocumentSequenceService;
+use App\Services\SalesInvoiceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -263,7 +265,7 @@ class AdminLeadController extends Controller
             $tax = (float) (Setting::isVatEnabled() ? round($subtotal * (Setting::getVatRate() / 100), 2) : 0.00);
             $totalAmount = max(0, $subtotal + $shipping + $tax - $discount);
 
-            $orderNumber = 'ORD-' . strtoupper(Str::random(8));
+            $orderNumber = DocumentSequenceService::nextOrderNumber();
 
             $order = Order::create([
                 'user_id' => $lead->user_id,
@@ -301,6 +303,8 @@ class AdminLeadController extends Controller
             foreach ($orderItemsData as $itemData) {
                 $order->items()->create($itemData);
             }
+
+            app(SalesInvoiceService::class)->issueForOrder($order, $request->user()?->id);
 
             // Update Lead state to converted
             $lead->update([

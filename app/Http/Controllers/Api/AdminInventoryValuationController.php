@@ -148,34 +148,62 @@ class AdminInventoryValuationController extends Controller
 
     public function adjust(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'inventory.adjust');
+        $this->checkPermission($request, 'inventory.adjust', 'inventory.manage');
 
         $validated = $request->validate([
             'product_id' => 'required|exists:products,id',
             'variant_id' => 'nullable|exists:product_variants,id',
-            'adjustment_quantity' => 'required|integer',
+            'adjustment_quantity' => 'required|integer|not_in:0',
             'reason' => 'required|string|max:500',
             'unit_cost' => 'nullable|numeric|min:0',
+            'offset_coa_id' => 'nullable|exists:chart_of_accounts,id',
+            'entry_date' => 'nullable|date',
         ]);
 
         $product = Product::findOrFail($validated['product_id']);
-        $variant = !empty($validated['variant_id']) ? ProductVariant::find($validated['variant_id']) : null;
-        $currentStock = $variant ? $variant->stock_quantity : $product->stock_quantity;
+        $hasVariants = $product->variants()->exists();
+        if ($hasVariants && empty($validated['variant_id'])) {
+            return response()->json([
+                'message' => "Product '{$product->name}' has variants. Stock adjustments must be made to a specific variant.",
+                'code' => 'VARIANT_REQUIRED_FOR_STOCK_ADJUSTMENT',
+            ], 422);
+        }
 
+        $variant = !empty($validated['variant_id'])
+            ? ProductVariant::where('id', $validated['variant_id'])->where('product_id', $product->id)->first()
+            : null;
+        if (!empty($validated['variant_id']) && !$variant) {
+            return response()->json([
+                'message' => "The selected variant does not belong to product '{$product->name}'.",
+                'code' => 'INVALID_VARIANT_FOR_PRODUCT',
+            ], 422);
+        }
+
+        $currentStock = $variant ? $variant->stock_quantity : $product->stock_quantity;
         if ($currentStock + $validated['adjustment_quantity'] < 0) {
             return response()->json([
                 'message' => "Adjustment cannot reduce stock below 0. Current stock is {$currentStock}.",
             ], 422);
         }
 
-        $movement = InventoryCostingService::adjustStockManually(
-            $product,
-            $variant,
-            $validated['adjustment_quantity'],
-            $validated['reason'],
-            $request->user(),
-            isset($validated['unit_cost']) ? (float) $validated['unit_cost'] : null
-        );
+        try {
+            $movement = InventoryCostingService::adjustStockManually(
+                $product,
+                $variant,
+                (int) $validated['adjustment_quantity'],
+                $validated['reason'],
+                $request->user(),
+                isset($validated['unit_cost']) ? (float) $validated['unit_cost'] : null,
+                isset($validated['offset_coa_id']) ? (int) $validated['offset_coa_id'] : null,
+                $validated['entry_date'] ?? null
+            );
+
+            if ($variant) {
+                $product->syncStockFromVariants();
+            }
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         AuditLog::log(
             $request->user(),
@@ -188,6 +216,7 @@ class AdminInventoryValuationController extends Controller
         return response()->json([
             'message' => "Stock successfully adjusted for '{$product->name}'.",
             'movement' => $movement,
+            'journal_entry' => $movement->journalEntry,
             'new_stock_quantity' => $product->fresh()->stock_quantity,
         ]);
     }

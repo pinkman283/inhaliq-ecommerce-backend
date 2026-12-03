@@ -22,6 +22,7 @@ class InventoryMovement extends Model
         'balance_after',
         'reference_type',
         'reference_id',
+        'journal_entry_id',
         'user_id',
         'notes',
         'created_at',
@@ -48,5 +49,10 @@ class InventoryMovement extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function journalEntry(): BelongsTo
+    {
+        return $this->belongsTo(JournalEntry::class, 'journal_entry_id');
     }
 }

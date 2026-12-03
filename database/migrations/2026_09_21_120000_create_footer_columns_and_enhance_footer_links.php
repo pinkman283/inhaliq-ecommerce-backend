@@ -41,8 +41,8 @@ return new class extends Migration
         });
 
         // 3. Clean legacy AETHER data and seed initial Inheliq vape footer columns & links
-        DB::table('footer_links')->truncate();
-        DB::table('footer_columns')->truncate();
+        DB::table('footer_links')->delete();
+        DB::table('footer_columns')->delete();
 
         $initialColumns = [
             [

@@ -11,10 +11,12 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\User;
 use App\Services\InventoryCostingService;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class InventoryFifoRemediationTest extends TestCase
 {
+    use DatabaseTransactions;
     protected int $categoryId;
 
     protected function setUp(): void

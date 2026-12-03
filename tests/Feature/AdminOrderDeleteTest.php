@@ -7,11 +7,13 @@ use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AdminOrderDeleteTest extends TestCase
 {
+    use DatabaseTransactions;
     private function createAdmin(): User
     {
         return User::firstOrCreate(

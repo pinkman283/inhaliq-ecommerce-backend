@@ -3,12 +3,15 @@
 namespace Tests\Feature\Security;
 
 use App\Models\Order;
-use App\Models\User;
-use Laravel\Sanctum\Sanctum;
+use App\Models\OrderAccessToken;
+use App\Services\GuestOrderAccessService;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class OrderShowPrivacyTest extends TestCase
 {
+    use DatabaseTransactions;
+
     public function test_unauthenticated_stranger_cannot_view_unlinked_guest_order_pii(): void
     {
         $order = Order::factory()->create([
@@ -52,8 +55,15 @@ class OrderShowPrivacyTest extends TestCase
             'order_status' => 'pending',
         ]);
 
-        // Legitimate guest provides their phone or email verification
-        $response = $this->getJson("/api/orders/{$order->order_number}?email=valid.guest@example.com");
+        // Knowledge-based email/phone params must no longer unlock PII
+        $this->getJson("/api/orders/{$order->order_number}?email=valid.guest@example.com")->assertStatus(403);
+        $this->getJson("/api/orders/{$order->order_number}?phone=01711888777")->assertStatus(403);
+
+        // Legitimate guest presents their issued cryptographic X-Order-Access-Token
+        $issued = app(GuestOrderAccessService::class)->issueTokenForOrder($order, OrderAccessToken::SCOPE_ORDER_AND_INVOICE);
+        $response = $this->getJson("/api/orders/{$order->order_number}", [
+            'X-Order-Access-Token' => $issued['raw_token'],
+        ]);
         $response->assertStatus(200);
         $response->assertJsonPath('order_number', $order->order_number);
     }

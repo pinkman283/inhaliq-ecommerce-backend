@@ -5,11 +5,14 @@ namespace Tests\Feature\Security;
 use App\Models\Order;
 use App\Models\OrderReturn;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class ReturnRefundSafetyTest extends TestCase
 {
+    use DatabaseTransactions;
+
     public function test_cannot_refund_an_already_refunded_return(): void
     {
         $admin = User::factory()->create([

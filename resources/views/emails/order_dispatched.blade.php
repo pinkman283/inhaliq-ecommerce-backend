@@ -38,7 +38,7 @@
 
     @if(!empty($shipment->tracking_code))
     <div style="text-align: center; margin: 28px 0;">
-        <a href="https://steadfast.com.bd/t/{{ $shipment->tracking_code }}" class="button" style="background-color: #059669;">
+        <a href="{{ $shipment->tracking_url ?: 'https://steadfast.com.bd/t/' . $shipment->tracking_code }}" class="button" style="background-color: #059669;">
             Track Your Parcel Online &rarr;
         </a>
     </div>

@@ -118,7 +118,7 @@ class MailService
     /**
      * Send order confirmation email to customer.
      */
-    public static function sendOrderConfirmation(Order $order): void
+    public static function sendOrderConfirmation(Order $order, ?string $guestAccessToken = null): void
     {
         if (empty($order->customer_email) || !filter_var($order->customer_email, FILTER_VALIDATE_EMAIL)) {
             return;
@@ -131,7 +131,7 @@ class MailService
         Config::set('mail.from.name', $sender['name']);
         
         try {
-            Mail::to($order->customer_email)->send(new OrderConfirmationMail($order));
+            Mail::to($order->customer_email)->send(new OrderConfirmationMail($order, $guestAccessToken));
             Log::info("Order confirmation email sent to {$order->customer_email} for Order #{$order->order_number}");
         } catch (\Throwable $e) {
             Log::error("Failed to send order confirmation email to {$order->customer_email}: " . $e->getMessage());

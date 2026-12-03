@@ -20,7 +20,15 @@ class AdminProductController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'products.view', 'products.manage');
+        $this->checkPermission(
+            $request,
+            'products.view',
+            'products.manage',
+            'inventory.view',
+            'inventory.manage',
+            'inventory.adjust',
+            'inventory.valuation'
+        );
 
         $query = Product::with(['category', 'subcategory', 'brandRelation', 'primaryImage', 'images', 'variants'])
             ->withCount('images');
@@ -116,7 +124,15 @@ class AdminProductController extends Controller
 
     public function show(Request $request, int $id): JsonResponse
     {
-        $this->checkPermission($request, 'products.view', 'products.manage');
+        $this->checkPermission(
+            $request,
+            'products.view',
+            'products.manage',
+            'inventory.view',
+            'inventory.manage',
+            'inventory.adjust',
+            'inventory.valuation'
+        );
 
         $product = Product::with(['category', 'subcategory', 'brandRelation', 'images', 'variants', 'reviews'])->findOrFail($id);
         return response()->json($product);

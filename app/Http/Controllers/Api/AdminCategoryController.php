@@ -13,7 +13,16 @@ class AdminCategoryController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $this->checkPermission($request, 'categories.manage', 'products.view', 'products.manage');
+        $this->checkPermission(
+            $request,
+            'categories.manage',
+            'products.view',
+            'products.manage',
+            'inventory.view',
+            'inventory.manage',
+            'inventory.adjust',
+            'inventory.valuation'
+        );
 
         $categories = Category::withCount(['products', 'subcategoryProducts', 'children'])
             ->with(['parent.parent.parent', 'children.children.children'])

@@ -18,7 +18,7 @@
         <p style="margin: 0 0 16px 0; font-size: 13px; color: #64748b; line-height: 1.5;">
             We hope you love your purchase! Your feedback helps us improve and helps other customers find the right products.
         </p>
-        <a href="{{ env('FRONTEND_URL', 'http://localhost:3000') }}/account" class="button" style="background-color: #0f172a;">
+        <a href="{{ env('FRONTEND_URL', 'http://localhost:3000') }}/dashboard" class="button" style="background-color: #0f172a;">
             View Order & Leave Review &rarr;
         </a>
     </div>

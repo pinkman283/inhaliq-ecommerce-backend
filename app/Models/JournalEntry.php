@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use LogicException;
 
 class JournalEntry extends Model
 {
@@ -36,6 +37,17 @@ class JournalEntry extends Model
         'posted_at' => 'datetime',
         'is_reversed' => 'boolean',
     ];
+
+    protected static function booted(): void
+    {
+        static::deleting(function (JournalEntry $entry) {
+            if ($entry->status === 'posted' || $entry->is_reversed || $entry->reversal_entry_id !== null) {
+                throw new LogicException(
+                    "Posted or reversed Journal Entry {$entry->entry_number} is immutable and cannot be deleted; create a reversing entry instead."
+                );
+            }
+        });
+    }
 
     public function lines(): HasMany
     {

@@ -2,12 +2,14 @@
 
 namespace App\Models;
 
+use App\Services\DocumentSequenceService;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use LogicException;
 
 class Order extends Model
 {
@@ -17,6 +19,13 @@ class Order extends Model
         'user_id',
         'order_number',
         'order_source',
+        'origin_type',
+        'source_domain',
+        'acquisition_channel',
+        'utm_source',
+        'utm_medium',
+        'utm_campaign',
+        'referrer_host',
         'pos_register_session_id',
         'cashier_user_id',
         'customer_name',
@@ -44,6 +53,7 @@ class Order extends Model
         'amount_collected_courier',
         'amount_remitted_merchant',
         'amount_refunded',
+        'non_cash_credited_amount',
         'shipping_method',
         'tracking_code',
         'carrier',
@@ -78,6 +88,7 @@ class Order extends Model
             'amount_collected_courier' => 'float',
             'amount_remitted_merchant' => 'float',
             'amount_refunded' => 'float',
+            'non_cash_credited_amount' => 'float',
             'total_amount' => 'float',
             'cogs_amount' => 'float',
             'gross_profit' => 'float',
@@ -89,11 +100,40 @@ class Order extends Model
         ];
     }
 
+    protected static function booted(): void
+    {
+        static::creating(function (Order $order) {
+            if (empty($order->order_number)) {
+                $order->order_number = DocumentSequenceService::nextOrderNumber();
+            }
+        });
+
+        static::updating(function (Order $order) {
+            $originalNumber = $order->getRawOriginal('order_number');
+            if ($originalNumber !== null && $originalNumber !== '' && $order->isDirty('order_number')) {
+                throw new LogicException('Order number cannot be modified once persisted.');
+            }
+        });
+    }
+
     protected $appends = ['invoice_number'];
 
-    public function getInvoiceNumberAttribute(): string
+    public function getInvoiceNumberAttribute(): ?string
     {
-        return 'INV-' . str_pad((string) $this->id, 6, '0', STR_PAD_LEFT);
+        if ($this->relationLoaded('salesInvoice')) {
+            return $this->getRelation('salesInvoice')?->invoice_number;
+        }
+
+        if (!$this->exists) {
+            return null;
+        }
+
+        return $this->salesInvoice()->value('invoice_number');
+    }
+
+    public function salesInvoice(): HasOne
+    {
+        return $this->hasOne(SalesInvoice::class);
     }
 
     public function user(): BelongsTo
@@ -171,15 +211,32 @@ class Order extends Model
         return $this->hasMany(OrderPayment::class)->orderBy('created_at', 'asc');
     }
 
+    public function customerPayments(): HasMany
+    {
+        return $this->hasMany(CustomerPayment::class)->orderBy('created_at', 'asc');
+    }
+
+    public function adjustments(): HasMany
+    {
+        return $this->hasMany(RefundAdjustment::class)->orderBy('created_at', 'desc');
+    }
+
     /**
      * Compute total collected amount from payment ledger.
      */
     public function getPaidAmountAttribute(): float
     {
-        $ledgerPaid = (float) $this->payments()
-            ->where('status', 'completed')
-            ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
-            ->sum('amount');
+        if ($this->relationLoaded('payments')) {
+            $ledgerPaid = (float) $this->payments
+                ->where('status', 'completed')
+                ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+                ->sum('amount');
+        } else {
+            $ledgerPaid = (float) $this->payments()
+                ->where('status', 'completed')
+                ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+                ->sum('amount');
+        }
 
         // Include courier collected amount if no ledger records exist yet (backward compatibility)
         if ($ledgerPaid <= 0 && (float) ($this->amount_collected_courier ?? 0) > 0) {
@@ -190,16 +247,25 @@ class Order extends Model
     }
 
     /**
-     * Compute outstanding remaining balance.
+     * Effective collectible order total after approved non-cash receivable waivers.
+     */
+    public function getEffectiveCollectibleTotalAttribute(): float
+    {
+        $total = round((float) $this->total_amount, 2);
+        $nonCashCredited = round((float) ($this->non_cash_credited_amount ?? 0), 2);
+
+        return max(0.00, round($total - $nonCashCredited, 2));
+    }
+
+    /**
+     * Compute outstanding remaining receivable balance without inflating AR for cash refunds.
      */
     public function getOutstandingBalanceAttribute(): float
     {
-        $total = round((float) $this->total_amount, 2);
+        $collectibleTotal = $this->effective_collectible_total;
         $paid = $this->paid_amount;
-        $refunded = round((float) ($this->amount_refunded ?? 0), 2);
-        $netPaid = max(0.00, round($paid - $refunded, 2));
 
-        return max(0.00, round($total - $netPaid, 2));
+        return max(0.00, round($collectibleTotal - $paid, 2));
     }
 
     /**
@@ -240,17 +306,21 @@ class Order extends Model
     public function recalculatePaymentStatus(): string
     {
         $total = round((float) $this->total_amount, 2);
+        $collectibleTotal = $this->effective_collectible_total;
         $refunded = round((float) ($this->amount_refunded ?? 0), 2);
+        $nonCashCredited = round((float) ($this->non_cash_credited_amount ?? 0), 2);
         $paid = $this->paid_amount;
 
         $newStatus = 'pending';
 
         if ($paid > 0 && $refunded >= $paid) {
             $newStatus = 'refunded';
-        } elseif ($refunded >= $total && $total > 0) {
+        } elseif ($refunded >= $collectibleTotal && $collectibleTotal > 0) {
             $newStatus = 'refunded';
         } elseif ($refunded > 0) {
             $newStatus = 'partially_refunded';
+        } elseif ($nonCashCredited > 0 && $paid >= $collectibleTotal && $total > 0) {
+            $newStatus = 'paid';
         } elseif ($paid >= $total && $total > 0) {
             $newStatus = 'paid';
         } elseif ($paid > 0) {
@@ -258,6 +328,9 @@ class Order extends Model
         }
 
         $this->update(['payment_status' => $newStatus]);
+
+        SalesInvoice::where('order_id', $this->id)
+            ->update(['payment_status_snapshot' => $newStatus]);
 
         return $newStatus;
     }

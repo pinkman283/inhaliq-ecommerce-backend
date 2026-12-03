@@ -135,6 +135,7 @@ class AdminReturnController extends Controller
             'items.product.primaryImage',
             'items.variant',
             'items.orderItem',
+            'adjustments.journalEntry',
         ]);
 
         if (is_numeric($id)) {
@@ -197,7 +198,7 @@ class AdminReturnController extends Controller
         $orderReturn = $this->returnService->createReturn($order, $request->all(), $request->user());
 
         AuditLog::log(
-            $request->user()?->id,
+            $request->user(),
             'order.return_created',
             'OrderReturn',
             $orderReturn->id,
@@ -222,10 +223,17 @@ class AdminReturnController extends Controller
 
         $orderReturn = OrderReturn::findOrFail($id);
 
-        $orderReturn = $this->returnService->receiveReturn($orderReturn, $request->all(), $request->user());
+        try {
+            $orderReturn = $this->returnService->receiveReturn($orderReturn, $request->all(), $request->user());
+        } catch (\InvalidArgumentException|\LogicException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
 
         AuditLog::log(
-            $request->user()?->id,
+            $request->user(),
             'order.return_received',
             'OrderReturn',
             $orderReturn->id,
@@ -269,10 +277,17 @@ class AdminReturnController extends Controller
             ], 422);
         }
 
-        $orderReturn = $this->returnService->inspectAndDispose($orderReturn, $request->items, $request->user());
+        try {
+            $orderReturn = $this->returnService->inspectAndDispose($orderReturn, $request->items, $request->user());
+        } catch (\InvalidArgumentException|\LogicException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
 
         AuditLog::log(
-            $request->user()?->id,
+            $request->user(),
             'order.return_qc_completed',
             'OrderReturn',
             $orderReturn->id,
@@ -297,13 +312,6 @@ class AdminReturnController extends Controller
 
         $orderReturn = OrderReturn::with('order')->findOrFail($id);
 
-        if (in_array($orderReturn->refund_status, ['processed', 'store_credit_issued'])) {
-            return response()->json([
-                'status' => 'error',
-                'message' => "Return #{$orderReturn->return_number} has already been refunded.",
-            ], 422);
-        }
-
         $validator = Validator::make($request->all(), [
             'refund_amount' => 'required|numeric|min:0',
             'refund_method' => 'required|in:cash,bank_transfer,bkash,nagad,rocket,store_credit,none',
@@ -317,38 +325,45 @@ class AdminReturnController extends Controller
             ], 422);
         }
 
-        $order = $orderReturn->order;
-        $remainingRefundable = max(0.00, round((float) $order->total_amount - (float) ($order->amount_refunded ?? 0.00), 2));
-        $requestedAmount = round((float) $request->input('refund_amount', $orderReturn->refund_amount), 2);
+        $validated = $validator->validated();
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('returnrefund:' . $id . ':' . trim((string) $rawIdemKey)) : null;
 
-        if ($requestedAmount > $remainingRefundable) {
-            return response()->json([
-                'status' => 'error',
-                'message' => "Refund amount (৳{$requestedAmount}) exceeds the order's remaining refundable balance of ৳{$remainingRefundable}.",
-            ], 422);
-        }
+        return \App\Services\IdempotencyService::run(
+            $scopedIdemKey,
+            array_merge($validated, ['return_id' => $id]),
+            function () use ($request, $orderReturn, $validated) {
+                try {
+                    $processed = $this->returnService->processRefund($orderReturn, $validated, $request->user());
+                } catch (\InvalidArgumentException $e) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => $e->getMessage(),
+                    ], 422);
+                }
 
-        $orderReturn = $this->returnService->processRefund($orderReturn, $request->all(), $request->user());
+                AuditLog::log(
+                    $request->user(),
+                    'order.return_refund_processed',
+                    'OrderReturn',
+                    $processed->id,
+                    "Processed refund of ৳{$processed->refund_amount} via {$processed->refund_method} for Return #{$processed->return_number}",
+                    null,
+                    ['refund_amount' => $processed->refund_amount, 'refund_method' => $processed->refund_method]
+                );
 
-        AuditLog::log(
-            $request->user(),
-            'order.return_refund_processed',
-            'OrderReturn',
-            $orderReturn->id,
-            "Processed refund of ৳{$orderReturn->refund_amount} via {$orderReturn->refund_method} for Return #{$orderReturn->return_number}",
-            null,
-            ['refund_amount' => $orderReturn->refund_amount, 'refund_method' => $orderReturn->refund_method]
+                return response()->json([
+                    'status' => 'success',
+                    'message' => "Refund of ৳{$processed->refund_amount} processed and posted to ledger.",
+                    'data' => $processed,
+                ]);
+            },
+            $request->user()?->id
         );
-
-        return response()->json([
-            'status' => 'success',
-            'message' => "Refund of ৳{$orderReturn->refund_amount} processed and posted to ledger.",
-            'data' => $orderReturn,
-        ]);
     }
 
     /**
-     * Delete a single return record.
+     * Delete an unposted draft return record. Posted/inspected/refunded returns are protected.
      */
     public function destroy(Request $request, int $id): JsonResponse
     {
@@ -356,22 +371,42 @@ class AdminReturnController extends Controller
 
         $orderReturn = OrderReturn::with('items')->findOrFail($id);
         $returnNumber = $orderReturn->return_number;
+
+        if (!$orderReturn->canBeHardDeleted()) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Return #{$returnNumber} has inspection, refund, or ledger history and cannot be permanently deleted.",
+            ], 422);
+        }
+
         $oldValues = $orderReturn->toArray();
 
-        DB::transaction(function () use ($orderReturn, $request, $id, $returnNumber, $oldValues) {
-            $orderReturn->items()->delete();
-            $orderReturn->delete();
+        try {
+            DB::transaction(function () use ($request, $id, $returnNumber, $oldValues) {
+                $lockedReturn = OrderReturn::with('items')->where('id', $id)->lockForUpdate()->firstOrFail();
+                if (!$lockedReturn->canBeHardDeleted()) {
+                    throw new \InvalidArgumentException("Return #{$returnNumber} has inspection, refund, or ledger history and cannot be permanently deleted.");
+                }
 
-            AuditLog::log(
-                $request->user(),
-                'order.return_deleted',
-                'OrderReturn',
-                $id,
-                "Deleted return #{$returnNumber}",
-                $oldValues,
-                null
-            );
-        });
+                $lockedReturn->items()->delete();
+                $lockedReturn->delete();
+
+                AuditLog::log(
+                    $request->user(),
+                    'order.return_deleted',
+                    'OrderReturn',
+                    $id,
+                    "Deleted unposted return #{$returnNumber}",
+                    $oldValues,
+                    null
+                );
+            });
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
 
         return response()->json([
             'status' => 'success',
@@ -380,7 +415,73 @@ class AdminReturnController extends Controller
     }
 
     /**
-     * Bulk delete return records.
+     * Cancel an un-refunded return record while preserving audit trail.
+     */
+    public function cancel(Request $request, int $id): JsonResponse
+    {
+        $this->checkPermission($request, 'returns.manage');
+
+        $validated = $request->validate([
+            'reason' => 'nullable|string|max:500',
+        ]);
+
+        try {
+            $cancelled = DB::transaction(function () use ($request, $id, $validated) {
+                $lockedReturn = OrderReturn::where('id', $id)->lockForUpdate()->firstOrFail();
+
+                if ($lockedReturn->status === 'cancelled') {
+                    throw new \InvalidArgumentException("Return #{$lockedReturn->return_number} is already cancelled.");
+                }
+
+                if (!$lockedReturn->canBeHardDeleted()) {
+                    throw new \InvalidArgumentException("Return #{$lockedReturn->return_number} already has QC disposition, refund, or accounting postings and cannot be cancelled cleanly.");
+                }
+
+                $reason = trim((string) ($validated['reason'] ?? 'Cancelled by administrator'));
+                $lockedReturn->update([
+                    'status' => 'cancelled',
+                    'cancelled_at' => now(),
+                    'cancelled_by_user_id' => $request->user()?->id,
+                    'cancellation_reason' => $reason,
+                ]);
+
+                $hasOtherActiveReturns = OrderReturn::where('order_id', $lockedReturn->order_id)
+                    ->where('id', '!=', $lockedReturn->id)
+                    ->where('status', '!=', 'cancelled')
+                    ->exists();
+
+                if (!$hasOtherActiveReturns && $lockedReturn->order) {
+                    $lockedReturn->order->update(['return_status' => 'none']);
+                }
+
+                AuditLog::log(
+                    $request->user(),
+                    'order.return_cancelled',
+                    'OrderReturn',
+                    $lockedReturn->id,
+                    "Cancelled Return #{$lockedReturn->return_number}. Reason: {$reason}",
+                    null,
+                    ['status' => 'cancelled', 'reason' => $reason]
+                );
+
+                return $lockedReturn->fresh(['order', 'items']);
+            });
+
+            return response()->json([
+                'status' => 'success',
+                'message' => "Return #{$cancelled->return_number} cancelled.",
+                'data' => $cancelled,
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
+     * Bulk delete unposted draft return records. Rejects if any selected return is posted/refunded.
      */
     public function bulkDestroy(Request $request): JsonResponse
     {
@@ -391,35 +492,53 @@ class AdminReturnController extends Controller
             'ids.*' => 'integer',
         ]);
 
-        $count = 0;
+        try {
+            $count = 0;
 
-        DB::transaction(function () use ($validated, $request, &$count) {
-            $returns = OrderReturn::with('items')->whereIn('id', $validated['ids'])->get();
+            DB::transaction(function () use ($validated, $request, &$count) {
+                $returns = OrderReturn::with('items')
+                    ->whereIn('id', $validated['ids'])
+                    ->lockForUpdate()
+                    ->get();
 
-            foreach ($returns as $orderReturn) {
-                $returnNumber = $orderReturn->return_number;
-                $oldValues = $orderReturn->toArray();
+                foreach ($returns as $orderReturn) {
+                    if (!$orderReturn->canBeHardDeleted()) {
+                        throw new \InvalidArgumentException(
+                            "Return #{$orderReturn->return_number} has inspection, refund, or ledger history and cannot be permanently deleted."
+                        );
+                    }
+                }
 
-                $orderReturn->items()->delete();
-                $orderReturn->delete();
-                $count++;
+                foreach ($returns as $orderReturn) {
+                    $returnNumber = $orderReturn->return_number;
+                    $oldValues = $orderReturn->toArray();
 
-                AuditLog::log(
-                    $request->user(),
-                    'order.return_deleted',
-                    'OrderReturn',
-                    $orderReturn->id,
-                    "Bulk deleted return #{$returnNumber}",
-                    $oldValues,
-                    null
-                );
-            }
-        });
+                    $orderReturn->items()->delete();
+                    $orderReturn->delete();
+                    $count++;
 
-        return response()->json([
-            'status' => 'success',
-            'message' => "Successfully deleted {$count} return(s).",
-            'deleted_count' => $count,
-        ]);
+                    AuditLog::log(
+                        $request->user(),
+                        'order.return_deleted',
+                        'OrderReturn',
+                        $orderReturn->id,
+                        "Bulk deleted unposted return #{$returnNumber}",
+                        $oldValues,
+                        null
+                    );
+                }
+            });
+
+            return response()->json([
+                'status' => 'success',
+                'message' => "Successfully deleted {$count} return(s).",
+                'deleted_count' => $count,
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
     }
 }

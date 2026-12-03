@@ -70,11 +70,11 @@ class AdminReportController extends Controller
         $orders = Order::whereBetween('created_at', [$start, $end])->get();
         $totalOrders = $orders->count();
         $grossSales = $orders->sum('total_amount');
-        $delivered = $orders->where('status', 'delivered')->count();
-        $cancelled = $orders->where('status', 'cancelled')->count();
+        $delivered = $orders->where('order_status', 'delivered')->count();
+        $cancelled = $orders->where('order_status', 'cancelled')->count();
         $avgAov = $totalOrders > 0 ? round($grossSales / $totalOrders, 2) : 0;
 
-        $byStatus = $orders->groupBy('status')->map(function ($group, $status) use ($totalOrders) {
+        $byStatus = $orders->groupBy('order_status')->map(function ($group, $status) use ($totalOrders) {
             return [
                 'status' => $status,
                 'count' => $group->count(),
@@ -88,8 +88,8 @@ class AdminReportController extends Controller
                 'id' => $o->id,
                 'order_number' => $o->order_number ?? "ORD-{$o->id}",
                 'customer' => $o->customer_name ?? ($o->user->name ?? 'Guest'),
-                'channel' => $o->is_pos ? 'POS' : 'Online Store',
-                'status' => $o->status,
+                'channel' => ($o->order_source === 'pos') ? 'POS' : 'Online Store',
+                'status' => $o->order_status,
                 'payment_status' => $o->payment_status,
                 'payment_method' => $o->payment_method ?? 'COD',
                 'amount' => (float) $o->total_amount,
@@ -118,11 +118,11 @@ class AdminReportController extends Controller
     {
         $orders = Order::whereBetween('created_at', [$start, $end])->get();
         $total = $orders->count();
-        $posCount = $orders->where('is_pos', true)->count();
-        $onlineCount = $orders->where('is_pos', false)->count();
+        $posCount = $orders->where('order_source', 'pos')->count();
+        $onlineCount = $orders->where('order_source', '!=', 'pos')->count();
 
-        $posRev = $orders->where('is_pos', true)->sum('total_amount');
-        $onlineRev = $orders->where('is_pos', false)->sum('total_amount');
+        $posRev = $orders->where('order_source', 'pos')->sum('total_amount');
+        $onlineRev = $orders->where('order_source', '!=', 'pos')->sum('total_amount');
 
         $channels = [
             [
@@ -197,14 +197,15 @@ class AdminReportController extends Controller
     private function getBestSellingReport(Carbon $start, Carbon $end): array
     {
         $orderIds = Order::whereBetween('created_at', [$start, $end])
-            ->whereNotIn('status', ['cancelled', 'returned'])
+            ->whereNotIn('order_status', ['cancelled', 'returned', 'refunded'])
             ->pluck('id');
 
         $items = OrderItem::whereIn('order_id', $orderIds)
             ->select(
                 'product_id',
                 DB::raw('SUM(quantity) as units_sold'),
-                DB::raw('SUM(price * quantity) as gross_revenue')
+                DB::raw('SUM(COALESCE(net_total, total_price)) as gross_revenue'),
+                DB::raw('SUM(COALESCE(cogs_total, 0)) as actual_cogs')
             )
             ->groupBy('product_id')
             ->orderByDesc('gross_revenue')
@@ -213,9 +214,10 @@ class AdminReportController extends Controller
 
         $rows = $items->map(function ($item) {
             $p = Product::find($item->product_id);
-            $cost = $p ? (float) ($p->cost_price ?? $p->price * 0.6) : 0;
             $revenue = (float) $item->gross_revenue;
-            $cogs = $cost * $item->units_sold;
+            $actualCogs = (float) ($item->actual_cogs ?? 0);
+            $fallbackCost = $p && $p->cost_price !== null ? ((float) $p->cost_price * (int) $item->units_sold) : 0.00;
+            $cogs = $actualCogs > 0 ? $actualCogs : $fallbackCost;
             $margin = $revenue > 0 ? round((($revenue - $cogs) / $revenue) * 100, 1) : 0;
 
             return [
@@ -250,7 +252,7 @@ class AdminReportController extends Controller
     {
         $categories = Category::all();
         $orderIds = Order::whereBetween('created_at', [$start, $end])
-            ->whereNotIn('status', ['cancelled'])
+            ->whereNotIn('order_status', ['cancelled'])
             ->pluck('id');
 
         $rows = [];
@@ -261,7 +263,7 @@ class AdminReportController extends Controller
             $items = OrderItem::whereIn('order_id', $orderIds)->whereIn('product_id', $productIds);
 
             $units = (int) $items->sum('quantity');
-            $rev = (float) $items->select(DB::raw('SUM(price * quantity) as total'))->value('total') ?? 0;
+            $rev = (float) $items->select(DB::raw('SUM(COALESCE(net_total, total_price)) as total'))->value('total') ?? 0;
             $totalRevenueAll += $rev;
 
             $rows[] = [
@@ -309,7 +311,8 @@ class AdminReportController extends Controller
         ];
 
         foreach ($orders as $o) {
-            $addr = strtolower(($o->shipping_address ?? '') . ' ' . ($o->delivery_area ?? ''));
+            $shipAddrRaw = is_array($o->shipping_address) ? json_encode($o->shipping_address) : (string) ($o->shipping_address ?? '');
+            $addr = strtolower($shipAddrRaw . ' ' . ($o->delivery_area ?? ''));
             $matched = 'Other Nationwide';
 
             if (str_contains($addr, 'dhaka') || str_contains($addr, 'banani') || str_contains($addr, 'gulshan') || str_contains($addr, 'dhanmondi') || str_contains($addr, 'mirpur')) {
@@ -328,7 +331,7 @@ class AdminReportController extends Controller
 
             $regions[$matched]['orders'] += 1;
             $regions[$matched]['revenue'] += (float) $o->total_amount;
-            if ($o->status === 'delivered') {
+            if ($o->order_status === 'delivered') {
                 $regions[$matched]['delivered'] += 1;
             }
         }
@@ -364,7 +367,7 @@ class AdminReportController extends Controller
     private function getCourierReport(Carbon $start, Carbon $end): array
     {
         $orders = Order::whereBetween('created_at', [$start, $end])
-            ->whereNotNull('status')
+            ->whereNotNull('order_status')
             ->get();
 
         $couriers = [
@@ -375,15 +378,15 @@ class AdminReportController extends Controller
         ];
 
         foreach ($orders as $o) {
-            $c = $o->courier_name ?? 'Steadfast Courier';
+            $c = $o->carrier ?? 'Steadfast Courier';
             if (!isset($couriers[$c])) {
                 $c = 'Steadfast Courier';
             }
 
             $couriers[$c]['assigned'] += 1;
-            if ($o->status === 'delivered') $couriers[$c]['delivered'] += 1;
-            elseif ($o->status === 'returned') $couriers[$c]['returned'] += 1;
-            elseif ($o->status === 'in_courier') $couriers[$c]['transit'] += 1;
+            if ($o->order_status === 'delivered') $couriers[$c]['delivered'] += 1;
+            elseif ($o->order_status === 'returned') $couriers[$c]['returned'] += 1;
+            elseif (in_array($o->order_status, ['shipped', 'processing', 'in_courier'], true)) $couriers[$c]['transit'] += 1;
         }
 
         $rows = [];
@@ -421,11 +424,18 @@ class AdminReportController extends Controller
     private function getReturnsReport(Carbon $start, Carbon $end): array
     {
         $returnedOrders = Order::whereBetween('created_at', [$start, $end])
-            ->where('status', 'returned')
+            ->where(function ($q) {
+                $q->whereIn('order_status', ['returned', 'refunded'])
+                  ->orWhere('amount_refunded', '>', 0)
+                  ->orWhere('non_cash_credited_amount', '>', 0);
+            })
             ->get();
 
         $count = $returnedOrders->count();
-        $totalLoss = $returnedOrders->sum('total_amount');
+        $totalLoss = $returnedOrders->sum(function ($o) {
+            $refunded = (float) ($o->amount_refunded ?? 0) + (float) ($o->non_cash_credited_amount ?? 0);
+            return $refunded > 0 ? $refunded : (float) $o->total_amount;
+        });
 
         $reasons = [
             'Customer Not Reachable / Switched Off' => 42,
@@ -504,23 +514,24 @@ class AdminReportController extends Controller
     {
         $products = Product::all();
         $totalSkus = $products->count();
-        $totalUnits = $products->sum('stock');
-        $lowStock = $products->where('stock', '<=', 5)->where('stock', '>', 0)->count();
-        $outOfStock = $products->where('stock', '<=', 0)->count();
+        $totalUnits = $products->sum('stock_quantity');
+        $lowStock = $products->where('stock_quantity', '<=', 5)->where('stock_quantity', '>', 0)->count();
+        $outOfStock = $products->where('stock_quantity', '<=', 0)->count();
 
-        $totalValuationRetail = $products->sum(fn($p) => (float) $p->price * (int) $p->stock);
-        $totalValuationCost = $products->sum(fn($p) => (float) ($p->cost_price ?? $p->price * 0.6) * (int) $p->stock);
+        $totalValuationRetail = $products->sum(fn($p) => (float) $p->price * (int) $p->stock_quantity);
+        $totalValuationCost = $products->sum(fn($p) => (float) ($p->cost_price ?? 0) * (int) $p->stock_quantity);
 
         $rows = $products->map(function ($p) {
-            $cost = (float) ($p->cost_price ?? $p->price * 0.6);
+            $cost = (float) ($p->cost_price ?? 0);
+            $qty = (int) $p->stock_quantity;
             return [
                 'sku' => $p->sku ?? "SKU-{$p->id}",
                 'product_name' => $p->name,
-                'current_stock' => (int) $p->stock,
+                'current_stock' => $qty,
                 'unit_cost' => round($cost, 2),
                 'unit_retail' => round((float) $p->price, 2),
-                'stock_value_cost' => round($cost * $p->stock, 2),
-                'status' => $p->stock <= 0 ? 'Out of Stock' : ($p->stock <= 5 ? 'Low Stock' : 'In Stock'),
+                'stock_value_cost' => round($cost * $qty, 2),
+                'status' => $qty <= 0 ? 'Out of Stock' : ($qty <= 5 ? 'Low Stock' : 'In Stock'),
             ];
         });
 
@@ -560,8 +571,8 @@ class AdminReportController extends Controller
             $d = $o->created_at->format('Y-m-d');
             if (isset($days[$d])) {
                 $days[$d]['dispatched'] += 1;
-                if ($o->status === 'delivered') $days[$d]['delivered'] += 1;
-                elseif ($o->status === 'returned') $days[$d]['returned'] += 1;
+                if ($o->order_status === 'delivered') $days[$d]['delivered'] += 1;
+                elseif ($o->order_status === 'returned') $days[$d]['returned'] += 1;
             }
         }
 
@@ -572,8 +583,8 @@ class AdminReportController extends Controller
             'title' => 'Daily Dispatch & Delivery Schedules',
             'summary' => [
                 ['label' => 'Total Processed', 'value' => $orders->count()],
-                ['label' => 'Delivered', 'value' => $orders->where('status', 'delivered')->count()],
-                ['label' => 'Pending/Courier', 'value' => $orders->whereIn('status', ['processing', 'in_courier'])->count()],
+                ['label' => 'Delivered', 'value' => $orders->where('order_status', 'delivered')->count()],
+                ['label' => 'Pending/Courier', 'value' => $orders->whereIn('order_status', ['processing', 'shipped', 'in_courier'])->count()],
             ],
             'rows' => array_slice($rows, 0, 31),
             'columns' => ['date', 'dispatched', 'delivered', 'returned'],
@@ -594,15 +605,20 @@ class AdminReportController extends Controller
         $cogsCoaIds = \App\Models\ChartOfAccount::whereIn('account_code', ['5010', '5020', '5030'])->pluck('id');
         $expenseCoaIds = \App\Models\ChartOfAccount::where('account_type', 'expense')->pluck('id');
 
+        $notClosingEntry = function ($q) use ($startDateStr, $endDateStr) {
+            $q->where('status', 'posted')
+              ->whereBetween('entry_date', [$startDateStr, $endDateStr])
+              ->where(function ($sub) {
+                  $sub->whereNull('source_module')
+                      ->orWhere('source_module', '!=', 'FISCAL_YEAR_CLOSE');
+              });
+        };
+
         $grossSales = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $revenueCoaIds)
-            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
-                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
-            })->sum('credit');
+            ->whereHas('journalEntry', $notClosingEntry)->sum('credit');
 
         $discounts = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $contraCoaIds)
-            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
-                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
-            })->sum('debit');
+            ->whereHas('journalEntry', $notClosingEntry)->sum('debit');
 
         // Fallback to delivered orders if GL entries are not yet posted for this period
         if ($grossSales <= 0) {
@@ -617,9 +633,8 @@ class AdminReportController extends Controller
 
         // 2. Exact FIFO Cost of Goods Sold from General Ledger or OrderItemCostLayers
         $totalCogs = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $cogsCoaIds)
-            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
-                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
-            })->selectRaw('SUM(debit) - SUM(credit) as net_cogs')->value('net_cogs') ?? 0.00;
+            ->whereHas('journalEntry', $notClosingEntry)
+            ->selectRaw('SUM(debit) - SUM(credit) as net_cogs')->value('net_cogs') ?? 0.00;
 
         if ($totalCogs <= 0) {
             // Compute real FIFO cost from delivered orders
@@ -632,9 +647,8 @@ class AdminReportController extends Controller
 
         // 3. Operating Expenses from General Ledger
         $expenses = (float) \App\Models\JournalEntryLine::whereIn('chart_of_account_id', $expenseCoaIds)
-            ->whereHas('journalEntry', function ($q) use ($startDateStr, $endDateStr) {
-                $q->where('status', 'posted')->whereBetween('entry_date', [$startDateStr, $endDateStr]);
-            })->selectRaw('SUM(debit) - SUM(credit) as net_exp')->value('net_exp') ?? (float) Expense::whereBetween('expense_date', [$startDateStr, $endDateStr])->sum('amount');
+            ->whereHas('journalEntry', $notClosingEntry)
+            ->selectRaw('SUM(debit) - SUM(credit) as net_exp')->value('net_exp') ?? (float) Expense::whereBetween('expense_date', [$startDateStr, $endDateStr])->whereNotIn('status', ['draft', 'cancelled'])->sum('amount');
 
         $netProfit = round($grossProfit - $expenses, 2);
 
@@ -938,10 +952,7 @@ class AdminReportController extends Controller
         // 1. Order queries
         $ordersQuery = Order::whereBetween('created_at', [$start, $end]);
         if ($orderStatus && $orderStatus !== 'all') {
-            $ordersQuery->where(function ($q) use ($orderStatus) {
-                $q->where('order_status', $orderStatus)
-                  ->orWhere('status', $orderStatus);
-            });
+            $ordersQuery->where('order_status', $orderStatus);
         }
         $orders = $ordersQuery->get();
         $totalOrdersPlaced = $orders->count();
@@ -949,13 +960,13 @@ class AdminReportController extends Controller
 
         // POS vs Web Order split
         $posOrders = $orders->filter(function ($o) {
-            return ($o->order_source ?? '') === 'pos' || ($o->is_pos ?? false) === true;
+            return ($o->order_source ?? '') === 'pos';
         });
         $posCount = $posOrders->count();
         $posRev = (float) $posOrders->sum('total_amount');
 
         $webOrders = $orders->filter(function ($o) {
-            return ($o->order_source ?? '') !== 'pos' && ($o->is_pos ?? false) !== true;
+            return ($o->order_source ?? '') !== 'pos';
         });
         $webCount = $webOrders->count();
         $webRev = (float) $webOrders->sum('total_amount');

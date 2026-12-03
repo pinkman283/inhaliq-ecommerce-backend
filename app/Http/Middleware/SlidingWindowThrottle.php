@@ -177,7 +177,7 @@ class SlidingWindowThrottle
                     ],
                     [
                         'key' => 'order_guest:' . $email . '|' . $ip,
-                        'limit' => 8,
+                        'limit' => 10,
                         'window' => 60,
                         'message' => 'Checkout rate limit reached for this account. Please wait before placing another order.',
                     ],
@@ -191,6 +191,34 @@ class SlidingWindowThrottle
                         'limit' => 30,
                         'window' => 60,
                         'message' => 'Too many order tracking requests. Please slow down.',
+                    ],
+                ];
+
+            // 4b-ii. Customer Order & Invoice Access (Dedicated anti-enumeration + brute-force defense)
+            case 'order-invoice':
+                if ($user) {
+                    return [
+                        [
+                            'key' => 'invoice_user:' . $user->id . '|' . $ip,
+                            'limit' => 30,
+                            'window' => 60,
+                            'message' => 'Too many order or invoice requests. Please wait a moment.',
+                        ],
+                    ];
+                }
+                $targetOrder = Str::upper(trim((string) $request->route('orderNumber', '')));
+                return [
+                    [
+                        'key' => 'invoice_guest_ip:' . $ip,
+                        'limit' => 20,
+                        'window' => 60,
+                        'message' => 'Too many order or invoice access attempts. Please wait before trying again.',
+                    ],
+                    [
+                        'key' => 'invoice_target:' . $ip . '|' . $targetOrder,
+                        'limit' => 10,
+                        'window' => 60,
+                        'message' => 'Too many access attempts for this order. Please wait before trying again.',
                     ],
                 ];
 
@@ -258,6 +286,18 @@ class SlidingWindowThrottle
                         'limit' => 30,
                         'window' => 60,
                         'message' => 'Administrative request threshold reached.',
+                    ],
+                ];
+
+            // 9. Unified Admin Global Document Search
+            case 'admin-search':
+                $userId = $user ? $user->id : 'anon';
+                return [
+                    [
+                        'key' => 'admin_search:' . $userId . '|' . $ip,
+                        'limit' => 60,
+                        'window' => 60,
+                        'message' => 'Global search rate limit reached. Please pause briefly before searching again.',
                     ],
                 ];
 

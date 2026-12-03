@@ -23,11 +23,19 @@ class ReconciliationSession extends Model
         'statement_end_date',
         'opening_balance',
         'closing_balance',
+        'reconciled_balance',
+        'difference_amount',
+        'erp_ledger_balance',
         'total_matched_credits',
         'total_matched_debits',
         'status',
         'reconciled_at',
         'reconciled_by_user_id',
+        'reopened_at',
+        'reopened_by_user_id',
+        'reopen_reason',
+        'created_by_user_id',
+        'import_hash',
         'notes',
     ];
 
@@ -36,14 +44,23 @@ class ReconciliationSession extends Model
         'statement_end_date' => 'date',
         'opening_balance' => 'float',
         'closing_balance' => 'float',
+        'reconciled_balance' => 'float',
+        'difference_amount' => 'float',
+        'erp_ledger_balance' => 'float',
         'total_matched_credits' => 'float',
         'total_matched_debits' => 'float',
         'reconciled_at' => 'datetime',
+        'reopened_at' => 'datetime',
     ];
 
     public function items(): HasMany
     {
         return $this->hasMany(ReconciliationItem::class, 'reconciliation_session_id');
+    }
+
+    public function matches(): HasMany
+    {
+        return $this->hasMany(ReconciliationMatch::class, 'reconciliation_session_id');
     }
 
     public function bankAccount(): BelongsTo
@@ -65,5 +82,14 @@ class ReconciliationSession extends Model
     {
         return $this->belongsTo(User::class, 'reconciled_by_user_id');
     }
-}
 
+    public function createdByUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'created_by_user_id');
+    }
+
+    public function reopenedByUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'reopened_by_user_id');
+    }
+}

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\StorefrontPageView;
 use App\Models\TrafficSession;
+use App\Services\OrderAttributionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -41,7 +42,13 @@ class TelemetryController extends Controller
         }
 
         // Determine Acquisition Channel
-        $channel = $this->determineChannel($referrer, $utmSource, $utmMedium);
+        $channel = OrderAttributionService::determineDisplayChannel(
+            $referrer,
+            $utmSource,
+            $utmMedium,
+            $request->input('fbclid'),
+            $request->input('gclid')
+        );
 
         // Determine Page Type
         $pageType = $this->determinePageType($urlPath);
@@ -80,46 +87,6 @@ class TelemetryController extends Controller
             'visitor_id' => $visitorId,
             'channel' => $channel,
         ]);
-    }
-
-    private function determineChannel(?string $referrer, ?string $utmSource, ?string $utmMedium): string
-    {
-        $source = strtolower($utmSource ?? '');
-        $medium = strtolower($utmMedium ?? '');
-        $ref = strtolower($referrer ?? '');
-
-        if ($medium === 'cpc' || str_contains($source, 'googleads') || str_contains($ref, 'adservice.google')) {
-            return 'Google Ads';
-        }
-        if (str_contains($source, 'maps') || str_contains($ref, 'maps.google')) {
-            return 'Google Maps';
-        }
-        if (str_contains($source, 'google') || str_contains($ref, 'google.')) {
-            return 'Google Organic';
-        }
-        if (str_contains($source, 'facebook') || str_contains($source, 'fb') || str_contains($source, 'instagram') || str_contains($ref, 'facebook.com') || str_contains($ref, 'instagram.com')) {
-            return 'Facebook';
-        }
-        if (str_contains($source, 'tiktok') || str_contains($ref, 'tiktok.com')) {
-            return 'TikTok';
-        }
-        if (str_contains($source, 'youtube') || str_contains($ref, 'youtube.com')) {
-            return 'YouTube';
-        }
-        if (str_contains($source, 'whatsapp') || str_contains($ref, 'whatsapp')) {
-            return 'WhatsApp';
-        }
-        if (str_contains($source, 'sms')) {
-            return 'SMS';
-        }
-        if (str_contains($source, 'app') || str_contains($medium, 'api')) {
-            return 'Mobile App / API';
-        }
-        if ($referrer && !str_contains($ref, 'localhost') && !str_contains($ref, 'inhaliq') && !str_contains($ref, '127.0.0.1')) {
-            return 'Referral';
-        }
-
-        return 'Direct';
     }
 
     private function determinePageType(string $path): string

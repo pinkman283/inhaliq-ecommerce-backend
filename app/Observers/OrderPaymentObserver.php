@@ -8,14 +8,26 @@ use Illuminate\Support\Facades\Log;
 
 class OrderPaymentObserver
 {
+    private const INCOMING_COLLECTION_TYPES = [
+        'collection',
+        'partial_payment',
+        'full_payment',
+        'advance',
+    ];
+
     /**
      * Handle the OrderPayment "saved" event (after create or update).
+     * Only completed incoming payment collections trigger collection journal entries;
+     * refunds ('type' === 'refund') and non-positive amounts are excluded.
      */
     public function saved(OrderPayment $payment): void
     {
         try {
-            // Only completed payments generate General Ledger entries
-            if ($payment->status === 'completed') {
+            if (
+                $payment->status === 'completed'
+                && in_array($payment->type, self::INCOMING_COLLECTION_TYPES, true)
+                && (float) $payment->amount > 0
+            ) {
                 AccountingService::postOrderPayment($payment);
             }
         } catch (\Throwable $e) {
@@ -25,6 +37,7 @@ class OrderPaymentObserver
                 'amount' => $payment->amount,
                 'trace' => $e->getTraceAsString(),
             ]);
+            throw $e;
         }
     }
 }

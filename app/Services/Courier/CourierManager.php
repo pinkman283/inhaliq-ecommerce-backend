@@ -7,6 +7,7 @@ use App\DTOs\Courier\ShipmentBookingDTO;
 use App\Models\AuditLog;
 use App\Models\Integration;
 use App\Models\Order;
+use App\Models\OrderPayment;
 use App\Models\Shipment;
 use App\Services\AccountingService;
 use Illuminate\Support\Facades\Cache;
@@ -256,23 +257,85 @@ class CourierManager
         $shipment->update($updates);
 
         // Reflect onto commercial Order status
-        $order = $shipment->order;
-        if ($order) {
-            if ($newStatus === 'delivered') {
-                $order->update([
-                    'order_status' => 'delivered',
-                    'delivered_at' => now(),
-                    'payment_status' => $order->payment_method === 'cash_on_delivery' ? 'paid' : $order->payment_status,
-                ]);
-            } elseif ($newStatus === 'in_transit' && in_array($order->order_status, ['pending', 'confirmed', 'processing'])) {
-                $order->update([
-                    'order_status' => 'processing',
-                    'shipped_at' => $order->shipped_at ?: now(),
-                ]);
-            }
+        if ($shipment->order_id) {
+            DB::transaction(function () use ($shipment, $newStatus, $tracking) {
+                $order = Order::where('id', $shipment->order_id)->lockForUpdate()->first();
+                if (!$order) {
+                    return;
+                }
+
+                if ($newStatus === 'delivered') {
+                    $collected = round((float) ($shipment->cod_amount ?? $order->total_amount), 2);
+                    $this->applyDeliveredCodCollection($order, $shipment, $collected);
+                } elseif ($newStatus === 'in_transit' && in_array($order->order_status, ['pending', 'confirmed', 'processing'])) {
+                    $order->update([
+                        'order_status' => 'processing',
+                        'shipped_at' => $order->shipped_at ?: now(),
+                    ]);
+                }
+            });
         }
 
         return $shipment;
+    }
+
+    /**
+     * Atomically record courier COD collection into OrderPayment (without firing the
+     * incoming collection observer, since COD sale recognition posts to 1120 cleared
+     * via CourierSettlement) and synchronize Order + SalesInvoice payment status.
+     */
+    public function applyDeliveredCodCollection(Order $order, Shipment $shipment, float $collectedAmount): void
+    {
+        $collected = round(max(0.00, $collectedAmount), 2);
+        $isCod = in_array(strtolower((string) ($order->payment_method ?? '')), ['cash_on_delivery', 'cod'], true);
+
+        $orderUpdates = [
+            'order_status' => 'delivered',
+            'delivered_at' => $order->delivered_at ?: now(),
+        ];
+
+        if ($collected > 0) {
+            $orderUpdates['amount_collected_courier'] = max((float) ($order->amount_collected_courier ?? 0), $collected);
+        }
+
+        $order->update($orderUpdates);
+
+        if ($isCod && $collected > 0) {
+            $txnRef = (string) ($shipment->consignment_id ?: $shipment->tracking_code ?: "SHIP-{$shipment->id}");
+            $alreadyRecorded = OrderPayment::where('order_id', $order->id)
+                ->where('status', 'completed')
+                ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+                ->where('transaction_id', $txnRef)
+                ->exists();
+
+            if (!$alreadyRecorded) {
+                $ledgerPaid = (float) $order->payments()
+                    ->where('status', 'completed')
+                    ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+                    ->sum('amount');
+
+                $delta = round(max(0.00, min((float) $order->total_amount, $collected) - $ledgerPaid), 2);
+                if ($delta > 0) {
+                    OrderPayment::withoutEvents(function () use ($order, $shipment, $delta, $txnRef, $collected) {
+                        $type = ($collected >= (float) $order->total_amount) ? 'full_payment' : 'partial_payment';
+                        $order->payments()->create([
+                            'payment_number' => OrderPayment::generatePaymentNumber(),
+                            'payment_method' => 'cash_on_delivery',
+                            'provider' => $shipment->provider ?: 'courier',
+                            'transaction_id' => $txnRef,
+                            'amount' => $delta,
+                            'currency' => 'BDT',
+                            'status' => 'completed',
+                            'type' => $type,
+                            'collected_at' => now(),
+                            'notes' => "COD collected by " . ucfirst((string) $shipment->provider) . " (Consignment #{$txnRef})",
+                        ]);
+                    });
+                }
+            }
+
+            $order->recalculatePaymentStatus();
+        }
     }
 
     /**

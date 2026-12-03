@@ -95,4 +95,12 @@
             @endif
         </div>
     @endif
+
+    @if(!empty($guestAccessUrl))
+        <div style="text-align: center; margin: 24px 0 8px 0;">
+            <a href="{{ $guestAccessUrl }}" class="button" style="background-color: #0f172a;">
+                View Order & Download Invoice &rarr;
+            </a>
+        </div>
+    @endif
 @endsection

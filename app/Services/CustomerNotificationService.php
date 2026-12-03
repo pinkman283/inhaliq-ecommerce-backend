@@ -12,7 +12,7 @@ class CustomerNotificationService
     /**
      * Send order confirmation email / SMS to customer
      */
-    public static function sendOrderConfirmation(Order $order): void
+    public static function sendOrderConfirmation(Order $order, ?string $guestAccessToken = null): void
     {
         $email = $order->customer_email;
         $phone = $order->customer_phone;
@@ -21,7 +21,7 @@ class CustomerNotificationService
 
         try {
             if ($email && filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                MailService::sendOrderConfirmation($order);
+                MailService::sendOrderConfirmation($order, $guestAccessToken);
             }
 
             if ($phone) {

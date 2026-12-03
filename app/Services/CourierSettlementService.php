@@ -2,13 +2,18 @@
 
 namespace App\Services;
 
+use App\Models\BankAccount;
 use App\Models\ChartOfAccount;
-use App\Models\JournalEntry;
+use App\Models\CourierSettlement;
+use App\Models\CourierSettlementItem;
+use App\Models\Order;
+use App\Models\OrderPayment;
 use App\Models\ReconciliationItem;
 use App\Models\ReconciliationSession;
 use App\Models\Shipment;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 
 class CourierSettlementService
 {
@@ -20,7 +25,8 @@ class CourierSettlementService
     }
 
     /**
-     * Process Courier Settlement Remittance (Steadfast, Pathao, or Paperfly)
+     * Legacy-compatible courier settlement entry point consolidated onto
+     * the authoritative CourierSettlement + 1120/6040 engine.
      *
      * @param array{
      *     courier: string,
@@ -43,13 +49,13 @@ class CourierSettlementService
     {
         $courier = strtolower(trim($payload['courier']));
         $settlementDate = $payload['settlement_date'] ?? now()->toDateString();
-        $referenceNumber = trim($payload['reference_number'] ?? ('SETTL-' . strtoupper(bin2hex(random_bytes(4)))));
-        $bankAccountCode = $payload['bank_account_code'] ?? '1020'; // Default to 1020 Bank
+        $referenceNumber = trim($payload['reference_number'] ?? DocumentSequenceService::nextSettlementNumber($courier));
+        $bankAccountCode = $payload['bank_account_code'] ?? '1020';
 
         $idempotencyKey = "COURIER-SETTL-{$courier}-" . preg_replace('/[^A-Za-z0-9\-_]/', '', $referenceNumber);
 
         // Check if already processed
-        $existingSession = ReconciliationSession::where('reconciliation_type', 'courier_cod')
+        $existingSession = ReconciliationSession::where('type', 'courier_cod')
             ->where('notes', 'like', "%{$idempotencyKey}%")
             ->first();
 
@@ -63,26 +69,63 @@ class CourierSettlementService
         }
 
         return DB::transaction(function () use ($payload, $courier, $settlementDate, $referenceNumber, $bankAccountCode, $idempotencyKey, $user) {
+            $lockedDupSession = ReconciliationSession::where('type', 'courier_cod')
+                ->where('notes', 'like', "%{$idempotencyKey}%")
+                ->lockForUpdate()
+                ->first();
+
+            if ($lockedDupSession) {
+                return [
+                    'success' => true,
+                    'already_processed' => true,
+                    'session' => $lockedDupSession->load('items'),
+                    'message' => "Settlement statement {$referenceNumber} was already reconciled.",
+                ];
+            }
+
+            $bankCoa = AccountingService::resolveChartOfAccount($bankAccountCode);
+            $codCoa = AccountingService::resolveChartOfAccount('1120');
+            $bankAccount = BankAccount::where('chart_of_account_id', $bankCoa->id)->first();
+
             $totalCod = 0.00;
             $totalCharge = 0.00;
             $totalNetRemitted = 0.00;
 
             $matchedCount = 0;
             $unmatchedCount = 0;
-            $processedItems = [];
+            $batchItems = [];
+            $seenShipmentIds = [];
 
-            // 1. Create Reconciliation Session
-            $session = ReconciliationSession::create([
-                'session_number' => 'REC-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3))),
-                'reconciliation_type' => 'courier_cod',
-                'period_start' => $settlementDate,
-                'period_end' => $settlementDate,
-                'status' => 'in_progress',
-                'notes' => "Courier COD Remittance [{$courier}]: {$referenceNumber} (key: {$idempotencyKey})",
-                'created_by_user_id' => $user?->id,
+            // 1. Create authoritative CourierSettlement header
+            $settlementNumber = CourierSettlement::where('settlement_number', $referenceNumber)->exists()
+                ? DocumentSequenceService::nextSettlementNumber($courier)
+                : $referenceNumber;
+
+            $settlement = CourierSettlement::create([
+                'settlement_number' => $settlementNumber,
+                'provider' => $courier,
+                'settlement_date' => $settlementDate,
+                'bank_account_id' => $bankAccount?->id,
+                'status' => 'reconciled',
+                'reconciled_by_user_id' => $user?->id,
+                'reconciled_at' => now(),
+                'notes' => "Reconciled via CourierSettlementService (ref: {$referenceNumber}, key: {$idempotencyKey})",
             ]);
 
-            // 2. Process each item
+            // 2. Create ReconciliationSession (for API & reporting backward compatibility)
+            $session = ReconciliationSession::create([
+                'session_number' => 'REC-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3))),
+                'type' => 'courier_cod',
+                'bank_account_id' => $bankAccount?->id,
+                'chart_of_account_id' => $codCoa->id,
+                'statement_start_date' => $settlementDate,
+                'statement_end_date' => $settlementDate,
+                'opening_balance' => 0.00,
+                'closing_balance' => 0.00,
+                'status' => 'in_progress',
+                'notes' => "Courier COD Remittance [{$courier}]: {$referenceNumber} (key: {$idempotencyKey}, batch: {$settlement->settlement_number})",
+            ]);
+
             foreach ($payload['items'] as $item) {
                 $cod = round((float) ($item['cod_amount'] ?? 0), 2);
                 $charge = round((float) ($item['courier_charge'] ?? 0), 2);
@@ -92,146 +135,202 @@ class CourierSettlementService
                 $totalCharge += $charge;
                 $totalNetRemitted += $net;
 
-                // Match shipment
+                // Match and lock shipment
                 $shipment = null;
                 if (!empty($item['tracking_code'])) {
-                    $shipment = Shipment::where('tracking_code', $item['tracking_code'])->first();
+                    $shipment = Shipment::where('tracking_code', $item['tracking_code'])->lockForUpdate()->first();
                 }
                 if (!$shipment && !empty($item['consignment_id'])) {
-                    $shipment = Shipment::where('consignment_id', $item['consignment_id'])->first();
+                    $shipment = Shipment::where('consignment_id', $item['consignment_id'])->lockForUpdate()->first();
                 }
                 if (!$shipment && !empty($item['order_number'])) {
-                    $shipment = Shipment::whereHas('order', fn($q) => $q->where('order_number', $item['order_number']))->first();
+                    $shipment = Shipment::whereHas('order', fn($q) => $q->where('order_number', $item['order_number']))->lockForUpdate()->first();
+                }
+
+                if ($shipment) {
+                    if (isset($seenShipmentIds[$shipment->id])) {
+                        throw new InvalidArgumentException("Duplicate shipment ({$shipment->consignment_id}) in settlement.");
+                    }
+                    $seenShipmentIds[$shipment->id] = true;
+
+                    if ($shipment->settlement_status === 'settled') {
+                        throw new InvalidArgumentException("Shipment #{$shipment->consignment_id} is already settled.");
+                    }
                 }
 
                 $isMatched = $shipment !== null;
                 if ($isMatched) {
                     $matchedCount++;
-                    // Mark shipment remitted
                     $shipment->update([
+                        'courier_settlement_id' => $settlement->id,
+                        'collected_amount' => $cod > 0 ? $cod : $shipment->collected_amount,
                         'remitted_amount' => $net,
                         'settlement_status' => 'settled',
                         'courier_charge' => $charge > 0 ? $charge : $shipment->courier_charge,
                         'cod_amount' => $cod > 0 ? $cod : $shipment->cod_amount,
                         'last_synced_at' => now(),
                     ]);
-                    if ($shipment->order) {
-                        $shipment->order->update([
-                            'amount_remitted_merchant' => $net,
-                        ]);
+                    if ($shipment->order_id) {
+                        $order = Order::where('id', $shipment->order_id)->lockForUpdate()->first();
+                        if ($order) {
+                            self::syncSettledOrderPayment(
+                                $order,
+                                $shipment,
+                                $cod,
+                                $net,
+                                $courier,
+                                $settlement->settlement_number,
+                                $user?->id
+                            );
+                        }
                     }
                 } else {
                     $unmatchedCount++;
                 }
 
-                // Record Item
+                CourierSettlementItem::create([
+                    'courier_settlement_id' => $settlement->id,
+                    'shipment_id' => $shipment?->id,
+                    'order_id' => $shipment?->order_id,
+                    'consignment_id' => $item['consignment_id'] ?? $shipment?->consignment_id,
+                    'tracking_code' => $item['tracking_code'] ?? $shipment?->tracking_code,
+                    'cod_collected' => $cod,
+                    'delivery_fee' => $charge,
+                    'rto_fee' => 0.00,
+                    'cod_fee' => 0.00,
+                    'other_fee' => 0.00,
+                    'net_payout' => $net,
+                    'status' => $isMatched ? 'matched' : 'unmatched',
+                ]);
+
                 ReconciliationItem::create([
                     'reconciliation_session_id' => $session->id,
-                    'line_type' => 'external_statement',
-                    'reference_type' => 'Shipment',
-                    'reference_id' => $shipment?->id,
-                    'reference_number' => $item['tracking_code'] ?? $item['consignment_id'] ?? $item['order_number'] ?? 'N/A',
+                    'item_type' => 'statement_line',
                     'transaction_date' => $settlementDate,
-                    'statement_amount' => $net,
-                    'ledger_amount' => $isMatched ? $cod : 0.00,
-                    'discrepancy_amount' => $isMatched ? round($cod - $net - $charge, 2) : 0.00,
-                    'match_status' => $isMatched ? 'matched' : 'unmatched',
+                    'reference_number' => $item['tracking_code'] ?? $item['consignment_id'] ?? $item['order_number'] ?? 'N/A',
+                    'description' => "Courier settlement {$settlement->settlement_number} ({$courier})",
+                    'amount' => $net,
+                    'direction' => 'credit',
+                    'status' => $isMatched ? 'matched' : 'unmatched',
                     'notes' => "COD: ৳{$cod}, Courier Charge: ৳{$charge}, Net Remitted: ৳{$net}",
                 ]);
             }
 
-            // 3. Post Double-Entry Journal Entry
-            // Debit Bank Account (e.g., 1020) for net remitted amount
-            // Debit Freight & Delivery Expense (6080) for courier service charges
-            // Credit Courier COD Clearing (1120) for total COD collected
-            $clearingCoa = ChartOfAccount::firstOrCreate(
-                ['account_code' => '1120'],
-                ['account_name' => 'Courier COD Clearing / In-Transit Cash', 'account_type' => 'asset', 'normal_balance' => 'debit', 'status' => 'active']
-            );
+            $expectedPayout = round($totalCod - $totalCharge, 2);
+            $settlement->update([
+                'total_cod_collected' => round($totalCod, 2),
+                'delivery_fees' => round($totalCharge, 2),
+                'expected_payout' => $expectedPayout,
+                'actual_payout' => round($totalNetRemitted, 2),
+                'variance' => round($expectedPayout - $totalNetRemitted, 2),
+            ]);
 
-            $bankCoa = ChartOfAccount::firstOrCreate(
-                ['account_code' => $bankAccountCode],
-                ['account_name' => 'Bank Accounts', 'account_type' => 'asset', 'normal_balance' => 'debit', 'status' => 'active']
-            );
-
-            $freightCoa = ChartOfAccount::firstOrCreate(
-                ['account_code' => '6080'],
-                ['account_name' => 'Shipping & Delivery Freight Expense', 'account_type' => 'expense', 'normal_balance' => 'debit', 'status' => 'active']
-            );
-
-            $journalLines = [];
-
-            // Net money deposited to Bank
-            if ($totalNetRemitted > 0) {
-                $journalLines[] = [
-                    'chart_of_account_id' => $bankCoa->id,
-                    'account_code' => $bankAccountCode,
-                    'debit' => $totalNetRemitted,
-                    'credit' => 0.00,
-                    'memo' => "Net courier remittance for [{$courier}] ref: {$referenceNumber}",
-                ];
-            }
-
-            // Courier charges recognized as delivery expense
-            if ($totalCharge > 0) {
-                $journalLines[] = [
-                    'chart_of_account_id' => $freightCoa->id,
-                    'account_code' => '6080',
-                    'debit' => $totalCharge,
-                    'credit' => 0.00,
-                    'memo' => "Courier delivery & COD service charges for [{$courier}] ref: {$referenceNumber}",
-                ];
-            }
-
-            // Clearing the in-transit courier receivable
-            if ($totalCod > 0) {
-                $journalLines[] = [
-                    'chart_of_account_id' => $clearingCoa->id,
-                    'account_code' => '1120',
-                    'debit' => 0.00,
-                    'credit' => $totalCod,
-                    'memo' => "Clear Courier COD Clearing for [{$courier}] ref: {$referenceNumber}",
-                ];
-            }
-
-            $journalEntry = null;
-            if (count($journalLines) >= 2) {
-                $header = [
-                    'entry_date' => $settlementDate,
-                    'reference_type' => 'CourierSettlement',
-                    'reference_id' => $session->id,
-                    'reference_number' => $referenceNumber,
-                    'narration' => "Courier COD Remittance Settlement for [{$courier}] Ref #{$referenceNumber}",
-                    'idempotency_key' => $idempotencyKey,
-                    'source_module' => 'COURIER_RECONCILIATION',
-                    'created_by_user_id' => $user?->id,
-                ];
-
-                $journalEntry = $this->accountingService->postJournalEntry($header, $journalLines);
+            // 3. Post single authoritative GL entry (1020 Bank + 6040 Courier Expense vs 1120 COD Clearing)
+            $journalEntry = AccountingService::postCourierSettlementBatch($settlement, $bankAccount?->id);
+            if ($journalEntry) {
+                $settlement->update(['journal_entry_id' => $journalEntry->id]);
             }
 
             // 4. Finalize Session
             $session->update([
                 'status' => 'reconciled',
-                'statement_ending_balance' => $totalNetRemitted,
-                'ledger_ending_balance' => $totalCod,
-                'reconciled_balance' => $totalNetRemitted,
-                'difference_amount' => 0.00,
-                'completed_at' => now(),
+                'closing_balance' => round($totalNetRemitted, 2),
+                'total_matched_credits' => round($totalNetRemitted, 2),
+                'total_matched_debits' => round($totalCod, 2),
+                'reconciled_at' => now(),
+                'reconciled_by_user_id' => $user?->id,
             ]);
 
             return [
                 'success' => true,
                 'session' => $session->fresh('items'),
+                'courier_settlement' => $settlement->fresh('items'),
                 'journal_entry' => $journalEntry,
                 'summary' => [
-                    'total_cod' => $totalCod,
-                    'total_courier_charges' => $totalCharge,
-                    'net_remitted_bank' => $totalNetRemitted,
+                    'total_cod' => round($totalCod, 2),
+                    'total_courier_charges' => round($totalCharge, 2),
+                    'net_remitted_bank' => round($totalNetRemitted, 2),
                     'matched_shipments' => $matchedCount,
                     'unmatched_shipments' => $unmatchedCount,
                 ],
             ];
         });
+    }
+
+    /**
+     * Synchronize a settled courier order's remittance totals, missing OrderPayment ledger
+     * collection, Order.payment_status, and SalesInvoice.payment_status_snapshot atomically.
+     *
+     * Must be invoked inside an active DB::transaction with $order locked for update.
+     */
+    public static function syncSettledOrderPayment(
+        Order $order,
+        ?Shipment $shipment,
+        float $codCollected,
+        float $netPayout,
+        string $provider,
+        string $settlementNumber,
+        ?int $userId = null
+    ): void {
+        $cod = round(max(0.00, $codCollected), 2);
+        $net = round($netPayout, 2);
+
+        $order->update([
+            'amount_remitted_merchant' => round((float) ($order->amount_remitted_merchant ?? 0) + $net, 2),
+            'amount_collected_courier' => max((float) ($order->amount_collected_courier ?? 0), $cod),
+        ]);
+
+        if ($cod <= 0 || in_array($order->order_status, ['cancelled'], true)) {
+            $order->recalculatePaymentStatus();
+            return;
+        }
+
+        // Determine existing completed incoming payments so partial or full COD webhooks are never double-counted
+        $ledgerPaid = (float) $order->payments()
+            ->where('status', 'completed')
+            ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+            ->sum('amount');
+
+        $targetCollectible = min((float) $order->effective_collectible_total, $cod);
+        $delta = round(max(0.00, $targetCollectible - $ledgerPaid), 2);
+
+        $txnRef = (string) ($shipment?->consignment_id ?: $shipment?->tracking_code ?: "{$settlementNumber}-ORD-{$order->id}");
+
+        $duplicateTxn = OrderPayment::where('order_id', $order->id)
+            ->where('status', 'completed')
+            ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+            ->where('transaction_id', $txnRef)
+            ->exists();
+
+        $effectiveProvider = $provider ?: ($shipment?->provider ?: 'courier');
+
+        if ($delta > 0 && !$duplicateTxn) {
+            OrderPayment::withoutEvents(function () use ($order, $delta, $effectiveProvider, $txnRef, $settlementNumber, $userId) {
+                $newTotalPaid = round((float) $order->payments()
+                    ->where('status', 'completed')
+                    ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+                    ->sum('amount') + $delta, 2);
+
+                $type = ($newTotalPaid >= (float) $order->effective_collectible_total) ? 'full_payment' : 'partial_payment';
+
+                $order->payments()->create([
+                    'payment_number' => OrderPayment::generatePaymentNumber(),
+                    'payment_method' => in_array(strtolower((string) $order->payment_method), ['cash_on_delivery', 'cod'], true)
+                        ? 'cash_on_delivery'
+                        : ($order->payment_method ?: 'cash_on_delivery'),
+                    'provider' => $effectiveProvider,
+                    'transaction_id' => $txnRef,
+                    'amount' => $delta,
+                    'currency' => 'BDT',
+                    'status' => 'completed',
+                    'type' => $type,
+                    'collected_at' => now(),
+                    'notes' => "Courier COD settled via batch #{$settlementNumber} (Consignment #{$txnRef})",
+                    'created_by_user_id' => $userId,
+                ]);
+            });
+        }
+
+        $order->recalculatePaymentStatus();
     }
 }

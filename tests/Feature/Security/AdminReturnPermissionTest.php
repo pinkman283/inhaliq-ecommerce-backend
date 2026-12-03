@@ -5,11 +5,14 @@ namespace Tests\Feature\Security;
 use App\Models\Order;
 use App\Models\OrderReturn;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AdminReturnPermissionTest extends TestCase
 {
+    use DatabaseTransactions;
+
     public function test_staff_without_returns_permission_is_forbidden_from_return_operations(): void
     {
         // 1. Staff with only unrelated permission (e.g., blog.read)

@@ -22,8 +22,8 @@ class InventoryCostingService
     public static function receiveGoods(GoodsReceiptItem $item, User $actor, ?string $notes = null): InventoryCostLayer
     {
         return DB::transaction(function () use ($item, $actor, $notes) {
-            $product = Product::findOrFail($item->product_id);
-            $variant = $item->variant_id ? ProductVariant::find($item->variant_id) : null;
+            $product = Product::where('id', $item->product_id)->lockForUpdate()->firstOrFail();
+            $variant = $item->variant_id ? ProductVariant::where('id', $item->variant_id)->lockForUpdate()->first() : null;
             $quantity = $item->quantity_received;
 
             // 1. Create FIFO Cost Layer
@@ -70,10 +70,17 @@ class InventoryCostingService
     public static function fulfillOrderAndComputeCogs(Order $order): Order
     {
         return DB::transaction(function () use ($order) {
-            // Idempotency check: if order has already computed COGS or allocated layers, skip duplicate fulfillment
-            if ($order->orderItemCostLayers()->exists() || (float)$order->cogs_amount > 0) {
+            // Idempotency check: if order has already computed COGS, allocated layers, or logged sale movement, skip duplicate fulfillment
+            $alreadyMoved = InventoryMovement::where('reference_type', 'Order')
+                ->where('reference_id', $order->order_number)
+                ->whereIn('movement_type', ['online_sale', 'pos_sale'])
+                ->exists();
+            if ($alreadyMoved || $order->orderItemCostLayers()->exists() || (float)$order->cogs_amount > 0) {
                 return $order->fresh(['items.costLayers', 'posSession', 'cashier']);
             }
+
+            // Always reload items from DB in case OrderObserver accessed empty items before items were inserted
+            $order->load('items');
 
             $totalOrderCogs = 0.00;
             $totalOrderRevenue = 0.00;
@@ -121,15 +128,20 @@ class InventoryCostingService
                         $remainingQty -= $take;
                     }
 
-                    // If order quantity exceeded available procurement cost layers, compute with documented cost basis
+                    // If order quantity exceeded available procurement cost layers, require an explicit documented cost basis.
+                    // Legitimate zero-cost items must explicitly document cost_price = 0.00; uncosted (null/negative) SKUs halt fail-closed.
                     if ($remainingQty > 0) {
-                        $baseCost = ($variant && $variant->cost_price !== null && (float)$variant->cost_price > 0)
-                            ? (float)$variant->cost_price
-                            : ($product->cost_price !== null && (float)$product->cost_price > 0 ? (float)$product->cost_price : null);
+                        $baseCost = null;
+                        if ($variant && $variant->cost_price !== null && (float) $variant->cost_price >= 0) {
+                            $baseCost = (float) $variant->cost_price;
+                        } elseif ($product->cost_price !== null && (float) $product->cost_price >= 0) {
+                            $baseCost = (float) $product->cost_price;
+                        }
 
                         if ($baseCost === null) {
-                            \Illuminate\Support\Facades\Log::warning("Fulfillment for product '{$product->name}' (ID: {$product->id}) has no FIFO layer or documented cost price; defaulting COGS base cost to 0.00 to guarantee stock decrement.");
-                            $baseCost = 0.00;
+                            throw new \RuntimeException(
+                                "Fulfillment halted for product '{$product->name}' (ID: {$product->id}) with no valid FIFO cost layer or documented cost price."
+                            );
                         }
 
                         $itemCogs += ($remainingQty * $baseCost);
@@ -175,7 +187,7 @@ class InventoryCostingService
 
             $orderGrossProfit = $order->total_amount - $totalOrderCogs;
 
-            $order->update([
+            $order->updateQuietly([
                 'cogs_amount' => $totalOrderCogs,
                 'gross_profit' => $orderGrossProfit,
             ]);
@@ -247,52 +259,78 @@ class InventoryCostingService
         int $adjustmentQty,
         string $reason,
         User $actor,
-        ?float $unitCost = null
+        ?float $unitCost = null,
+        ?int $offsetCoaId = null,
+        ?string $entryDate = null
     ): InventoryMovement {
-        return DB::transaction(function () use ($product, $variant, $adjustmentQty, $reason, $actor, $unitCost) {
-            $effectiveUnitCost = $unitCost;
-            if ($effectiveUnitCost === null) {
-                if ($variant && $variant->cost_price !== null && (float)$variant->cost_price > 0) {
-                    $effectiveUnitCost = (float)$variant->cost_price;
-                } elseif ($product->cost_price !== null && (float)$product->cost_price > 0) {
-                    $effectiveUnitCost = (float)$product->cost_price;
+        if ($adjustmentQty === 0) {
+            throw new \InvalidArgumentException("Adjustment quantity must be non-zero.");
+        }
+
+        return DB::transaction(function () use ($product, $variant, $adjustmentQty, $reason, $actor, $unitCost, $offsetCoaId, $entryDate) {
+            $lockedProduct = Product::where('id', $product->id)->lockForUpdate()->firstOrFail();
+            $lockedVariant = $variant
+                ? ProductVariant::where('id', $variant->id)->where('product_id', $lockedProduct->id)->lockForUpdate()->firstOrFail()
+                : null;
+
+            $currentQty = $lockedVariant ? (int) $lockedVariant->stock_quantity : (int) $lockedProduct->stock_quantity;
+            if ($currentQty + $adjustmentQty < 0) {
+                throw new \InvalidArgumentException("Cannot reduce stock below 0. Current stock is {$currentQty}.");
+            }
+
+            $documentedUnitCost = $unitCost;
+            if ($documentedUnitCost === null) {
+                if ($lockedVariant && $lockedVariant->cost_price !== null && (float) $lockedVariant->cost_price >= 0) {
+                    $documentedUnitCost = (float) $lockedVariant->cost_price;
+                } elseif ($lockedProduct->cost_price !== null && (float) $lockedProduct->cost_price >= 0) {
+                    $documentedUnitCost = (float) $lockedProduct->cost_price;
                 }
             }
 
-            if ($adjustmentQty > 0 && ($effectiveUnitCost === null || $effectiveUnitCost < 0)) {
-                throw new \InvalidArgumentException("Cannot increase inventory without a documented unit cost basis. Please specify the unit cost or ensure the product/variant cost price is set.");
-            }
-            $effectiveUnitCost = (float)($effectiveUnitCost ?? 0.00);
-            $totalCost = abs($adjustmentQty) * $effectiveUnitCost;
+            $totalCost = 0.00;
+            $effectiveUnitCost = 0.00;
 
             if ($adjustmentQty > 0) {
-                // Stock Inflow: Create new FIFO cost layer
+                if ($documentedUnitCost === null || $documentedUnitCost < 0) {
+                    throw new \InvalidArgumentException("Cannot increase inventory without a documented unit cost basis. Please specify the unit cost or ensure the product/variant cost price is set.");
+                }
+                $effectiveUnitCost = round((float) $documentedUnitCost, 4);
+                $totalCost = round($adjustmentQty * $effectiveUnitCost, 2);
+
                 InventoryCostLayer::create([
-                    'product_id' => $product->id,
-                    'variant_id' => $variant?->id,
+                    'product_id' => $lockedProduct->id,
+                    'variant_id' => $lockedVariant?->id,
                     'unit_cost' => $effectiveUnitCost,
                     'initial_quantity' => $adjustmentQty,
                     'remaining_quantity' => $adjustmentQty,
                     'is_depleted' => false,
                 ]);
 
-                $product->increment('stock_quantity', $adjustmentQty);
-                if ($variant) {
-                    $variant->increment('stock_quantity', $adjustmentQty);
+                if ($lockedVariant) {
+                    $lockedVariant->increment('stock_quantity', $adjustmentQty);
+                    $lockedProduct->syncStockFromVariants();
+                } else {
+                    $lockedProduct->increment('stock_quantity', $adjustmentQty);
                 }
-            } elseif ($adjustmentQty < 0) {
-                // Stock Outflow / Damage / Writeoff: Deplete cost layers
+            } else {
+                // Stock Outflow / Damage / Writeoff: Deplete FIFO layers and sum actual FIFO cost
                 $needed = abs($adjustmentQty);
-                $layers = InventoryCostLayer::where('product_id', $product->id)
-                    ->where('variant_id', $variant?->id)
+                $layers = InventoryCostLayer::where('product_id', $lockedProduct->id)
+                    ->where('variant_id', $lockedVariant?->id)
                     ->where('is_depleted', false)
+                    ->where('remaining_quantity', '>', 0)
                     ->orderBy('created_at', 'asc')
+                    ->orderBy('id', 'asc')
                     ->lockForUpdate()
                     ->get();
 
+                $consumedCost = 0.00;
                 foreach ($layers as $layer) {
-                    if ($needed <= 0) break;
+                    if ($needed <= 0) {
+                        break;
+                    }
                     $take = min($layer->remaining_quantity, $needed);
+                    $consumedCost += ($take * (float) $layer->unit_cost);
                     $layer->remaining_quantity -= $take;
                     if ($layer->remaining_quantity <= 0) {
                         $layer->is_depleted = true;
@@ -301,27 +339,144 @@ class InventoryCostingService
                     $needed -= $take;
                 }
 
-                $product->decrement('stock_quantity', abs($adjustmentQty));
-                if ($variant) {
-                    $variant->decrement('stock_quantity', abs($adjustmentQty));
+                if ($needed > 0) {
+                    if ($documentedUnitCost === null || $documentedUnitCost < 0) {
+                        throw new \InvalidArgumentException("Cannot decrease unlayered inventory without a documented unit cost basis. Please set product cost or specify unit cost.");
+                    }
+                    $consumedCost += ($needed * (float) $documentedUnitCost);
+                }
+
+                $totalCost = round($consumedCost, 2);
+                $effectiveUnitCost = round($totalCost / abs($adjustmentQty), 4);
+
+                if ($lockedVariant) {
+                    $lockedVariant->decrement('stock_quantity', abs($adjustmentQty));
+                    $lockedProduct->syncStockFromVariants();
+                } else {
+                    $lockedProduct->decrement('stock_quantity', abs($adjustmentQty));
                 }
             }
 
             $movementType = $adjustmentQty >= 0 ? 'manual_adjustment' : (str_contains(strtolower($reason), 'damage') ? 'damage_writeoff' : 'manual_adjustment');
 
-            return InventoryMovement::create([
-                'product_id' => $product->id,
-                'variant_id' => $variant?->id,
+            $movement = InventoryMovement::create([
+                'product_id' => $lockedProduct->id,
+                'variant_id' => $lockedVariant?->id,
                 'movement_type' => $movementType,
                 'quantity' => $adjustmentQty,
                 'unit_cost' => $effectiveUnitCost,
                 'total_cost' => $totalCost,
-                'balance_after' => $product->fresh()->stock_quantity,
+                'balance_after' => (int) $lockedProduct->fresh()->stock_quantity,
                 'reference_type' => 'ManualAdjustment',
-                'reference_id' => 'ADJ-' . time(),
+                'reference_id' => 'ADJ-' . now()->format('YmdHis') . '-' . $lockedProduct->id . '-' . \Illuminate\Support\Str::upper(\Illuminate\Support\Str::random(4)),
                 'user_id' => $actor->id,
                 'notes' => $reason,
             ]);
+
+            AccountingService::postInventoryAdjustmentMovement($movement, $offsetCoaId, $entryDate, $actor->id);
+
+            return $movement->fresh('journalEntry');
         });
+    }
+
+    /**
+     * Auditable POS backorder auto-replenishment when walk-in/counter sale exceeds recorded stock.
+     * Creates a documented FIFO cost layer and InventoryMovement instead of mutating stock silently.
+     */
+    public static function replenishPosBackorder(
+        Product $product,
+        ?ProductVariant $variant,
+        int $requiredQty,
+        string $orderNumber,
+        ?int $actorId = null
+    ): void {
+        $targetStock = $requiredQty + 10;
+
+        if ($variant) {
+            $currentVariantStock = (int) $variant->stock_quantity;
+            if ($currentVariantStock < $requiredQty) {
+                $delta = $targetStock - $currentVariantStock;
+                $unitCost = null;
+                if ($variant->cost_price !== null && (float) $variant->cost_price >= 0) {
+                    $unitCost = (float) $variant->cost_price;
+                } elseif ($product->cost_price !== null && (float) $product->cost_price >= 0) {
+                    $unitCost = (float) $product->cost_price;
+                }
+
+                if ($unitCost === null) {
+                    throw new \RuntimeException(
+                        "POS auto-replenishment halted for variant '{$variant->name}' (Product ID: {$product->id}) with no valid FIFO cost layer or documented cost price."
+                    );
+                }
+
+                InventoryCostLayer::create([
+                    'product_id' => $product->id,
+                    'variant_id' => $variant->id,
+                    'unit_cost' => $unitCost,
+                    'initial_quantity' => $delta,
+                    'remaining_quantity' => $delta,
+                    'is_depleted' => false,
+                ]);
+
+                $variant->increment('stock_quantity', $delta);
+                $product->increment('stock_quantity', $delta);
+
+                $replMov = InventoryMovement::create([
+                    'product_id' => $product->id,
+                    'variant_id' => $variant->id,
+                    'movement_type' => 'manual_adjustment',
+                    'quantity' => $delta,
+                    'unit_cost' => $unitCost,
+                    'total_cost' => round($delta * $unitCost, 2),
+                    'balance_after' => (int) $product->fresh()->stock_quantity,
+                    'reference_type' => 'PosAutoReplenish',
+                    'reference_id' => $orderNumber,
+                    'user_id' => $actorId,
+                    'notes' => "POS backorder auto-replenishment (+{$delta} units) for variant #{$variant->id} on Order #{$orderNumber}",
+                ]);
+                AccountingService::postInventoryAdjustmentMovement($replMov, null, now()->toDateString(), $actorId);
+            }
+            return;
+        }
+
+        $currentStock = (int) $product->stock_quantity;
+        if ($currentStock < $requiredQty) {
+            $delta = $targetStock - $currentStock;
+            $unitCost = ($product->cost_price !== null && (float) $product->cost_price >= 0)
+                ? (float) $product->cost_price
+                : null;
+
+            if ($unitCost === null) {
+                throw new \RuntimeException(
+                    "POS auto-replenishment halted for product '{$product->name}' (ID: {$product->id}) with no valid FIFO cost layer or documented cost price."
+                );
+            }
+
+            InventoryCostLayer::create([
+                'product_id' => $product->id,
+                'variant_id' => null,
+                'unit_cost' => $unitCost,
+                'initial_quantity' => $delta,
+                'remaining_quantity' => $delta,
+                'is_depleted' => false,
+            ]);
+
+            $product->increment('stock_quantity', $delta);
+
+            $replMov = InventoryMovement::create([
+                'product_id' => $product->id,
+                'variant_id' => null,
+                'movement_type' => 'manual_adjustment',
+                'quantity' => $delta,
+                'unit_cost' => $unitCost,
+                'total_cost' => round($delta * $unitCost, 2),
+                'balance_after' => (int) $product->fresh()->stock_quantity,
+                'reference_type' => 'PosAutoReplenish',
+                'reference_id' => $orderNumber,
+                'user_id' => $actorId,
+                'notes' => "POS backorder auto-replenishment (+{$delta} units) for Product #{$product->id} on Order #{$orderNumber}",
+            ]);
+            AccountingService::postInventoryAdjustmentMovement($replMov, null, now()->toDateString(), $actorId);
+        }
     }
 }

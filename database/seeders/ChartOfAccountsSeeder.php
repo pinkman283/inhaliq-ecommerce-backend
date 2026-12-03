@@ -45,6 +45,22 @@ class ChartOfAccountsSeeder extends Seeder
                 'description' => 'Outstanding dues owed by customers for orders fulfilled on credit or pending payment.',
             ],
             [
+                'account_code' => '1150',
+                'account_name' => 'Supplier Advances / Prepayments',
+                'account_type' => 'asset',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Cash deposits and prepayments made to vendors prior to Goods Receipt / Supplier Invoice billing.',
+            ],
+            [
+                'account_code' => '1155',
+                'account_name' => 'Vendor Receivables & Debit Claims',
+                'account_type' => 'asset',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Supplier debit notes, post-payment return credits, and damage claims receivable from vendors.',
+            ],
+            [
                 'account_code' => '1200',
                 'account_name' => 'Merchandise Inventory',
                 'account_type' => 'asset',
@@ -69,6 +85,14 @@ class ChartOfAccountsSeeder extends Seeder
                 'is_system' => true,
                 'is_active' => true,
                 'description' => 'Unpaid invoices and balances owed to vendors and suppliers for purchase orders.',
+            ],
+            [
+                'account_code' => '2015',
+                'account_name' => 'Goods Received Not Invoiced (GRNI)',
+                'account_type' => 'liability',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Accrued procurement liability for received GRN inventory awaiting Supplier Invoice matching.',
             ],
             [
                 'account_code' => '2020',
@@ -179,6 +203,22 @@ class ChartOfAccountsSeeder extends Seeder
                 'is_system' => false,
                 'is_active' => true,
                 'description' => 'COGS write-down due to damaged items, expiration, or inventory variance.',
+            ],
+            [
+                'account_code' => '5040',
+                'account_name' => 'Purchase Price & Procurement Variance',
+                'account_type' => 'cogs',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Price variance between GRN PO cost and Supplier Invoice, post-receipt vendor allowances, and FIFO return cost deltas.',
+            ],
+            [
+                'account_code' => '5045',
+                'account_name' => 'Freight-In & Procurement Landed Cost',
+                'account_type' => 'cogs',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Inbound supplier shipping, freight, and procurement landed charges recognized on vendor bills.',
             ],
 
             // 6000 Operating Expenses

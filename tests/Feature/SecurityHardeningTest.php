@@ -7,12 +7,14 @@ use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class SecurityHardeningTest extends TestCase
 {
+    use DatabaseTransactions;
     protected User $customerAlice;
     protected User $customerBob;
     protected User $adminUser;
@@ -94,7 +96,7 @@ class SecurityHardeningTest extends TestCase
 
         $response->assertStatus(403)
             ->assertJson([
-                'message' => 'Access Denied: You do not have authorization to view this customer order.',
+                'message' => 'Access Denied: Authenticated account ownership or a valid guest access token is required to view order details.',
             ]);
     }
 
@@ -107,7 +109,7 @@ class SecurityHardeningTest extends TestCase
 
         $response->assertStatus(403)
             ->assertJson([
-                'message' => 'Access Denied: You do not have authorization to view this customer order.',
+                'message' => 'Access Denied: Authenticated account ownership or a valid guest access token is required to view order details.',
             ]);
     }
 

@@ -13,8 +13,13 @@ use App\Models\Setting;
 use App\Models\Shipment;
 use App\Models\User;
 use App\Services\AccountingService;
+use App\Services\DocumentSequenceService;
+use App\Services\GuestOrderAccessService;
+use App\Services\IdempotencyService;
+use App\Services\OrderAttributionService;
 use App\Services\OrderTimelineService;
 use App\Services\PromotionEngine;
+use App\Services\SalesInvoiceService;
 use App\Services\StoreCreditService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -31,8 +36,8 @@ class AdminOrderController extends Controller
         'pending' => ['confirmed', 'processing', 'cancelled'],
         'confirmed' => ['processing', 'shipped', 'cancelled'],
         'processing' => ['shipped', 'cancelled'],
-        'shipped' => ['delivered', 'cancelled', 'refunded'],
-        'delivered' => ['refunded'],
+        'shipped' => ['delivered', 'cancelled'],
+        'delivered' => [],
         'cancelled' => [],
         'refunded' => [],
     ];
@@ -70,21 +75,57 @@ class AdminOrderController extends Controller
             'latestShipment',
             'shipments',
             'latestReturn',
+            'salesInvoice',
         ]);
 
         if ($request->filled('source') && $request->input('source') !== 'all') {
-            $query->where('order_source', $request->input('source'));
+            $sourceFilter = strtolower(trim((string) $request->input('source')));
+            if ($sourceFilter === 'web') {
+                $query->whereIn('order_source', ['online', 'web'])
+                    ->where(function ($q) {
+                        $q->where('origin_type', 'web')->orWhereNull('origin_type');
+                    });
+            } elseif ($sourceFilter === 'api') {
+                $query->where('origin_type', 'api');
+            } elseif ($sourceFilter === 'online') {
+                $query->whereIn('order_source', ['online', 'web']);
+            } elseif ($sourceFilter === 'admin') {
+                $query->where(function ($q) {
+                    $q->where('order_source', 'admin')->orWhere('origin_type', 'admin');
+                });
+            } else {
+                $query->where('order_source', $sourceFilter);
+            }
+        }
+
+        if ($request->filled('acquisition_channel') && $request->input('acquisition_channel') !== 'all') {
+            $acqFilter = strtolower(trim((string) $request->input('acquisition_channel')));
+            if ($acqFilter === 'google') {
+                $query->whereIn('acquisition_channel', ['google_ads', 'google_organic', 'google_maps']);
+            } elseif (in_array($acqFilter, ['web', 'api', 'pos', 'admin'], true)) {
+                $query->where(function ($q) use ($acqFilter) {
+                    $q->where('origin_type', $acqFilter)->orWhere('acquisition_channel', $acqFilter);
+                });
+            } else {
+                $query->where('acquisition_channel', $acqFilter);
+            }
         }
 
         if ($request->filled('search')) {
-            $search = $request->input('search');
+            $search = trim((string) $request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->where('order_number', 'like', "%{$search}%")
                   ->orWhere('customer_name', 'like', "%{$search}%")
                   ->orWhere('customer_email', 'like', "%{$search}%")
                   ->orWhere('customer_phone', 'like', "%{$search}%")
                   ->orWhere('tracking_code', 'like', "%{$search}%")
-                  ->orWhere('carrier', 'like', "%{$search}%");
+                  ->orWhere('carrier', 'like', "%{$search}%")
+                  ->orWhereHas('salesInvoice', function ($iq) use ($search) {
+                      $iq->where('invoice_number', 'like', "%{$search}%");
+                  });
+                if (ctype_digit($search)) {
+                    $q->orWhere('id', (int) $search);
+                }
             });
         }
 
@@ -177,11 +218,11 @@ class AdminOrderController extends Controller
         return response()->json($orders);
     }
 
-    public function show(Request $request, int $id): JsonResponse
+    public function show(Request $request, string $id): JsonResponse
     {
         $this->checkPermission($request, 'orders.view', 'orders.manage');
 
-        $order = Order::with([
+        $query = Order::with([
             'items.product',
             'items.variant',
             'user',
@@ -191,7 +232,22 @@ class AdminOrderController extends Controller
             'latestReturn',
             'timelineEvents',
             'payments',
-        ])->findOrFail($id);
+            'salesInvoice',
+            'adjustments.items',
+            'adjustments.journalEntry',
+            'adjustments.reversalJournalEntry',
+            'adjustments.orderReturn',
+            'adjustments.orderPayment',
+            'adjustments.storeCreditTransaction',
+            'adjustments.createdBy',
+            'adjustments.approvedBy',
+            'adjustments.issuedBy',
+            'adjustments.reversedBy',
+        ]);
+
+        $order = ctype_digit($id)
+            ? $query->findOrFail((int) $id)
+            : $query->where('order_number', $id)->firstOrFail();
 
         return response()->json($order);
     }
@@ -218,9 +274,9 @@ class AdminOrderController extends Controller
             'items.*.quantity' => 'required|integer|min:1',
             'items.*.unit_price' => 'nullable|numeric|min:0',
             'items.*.price_override_reason' => 'nullable|string|max:500',
-            'payment_status' => 'required|in:pending,paid,failed,refunded',
+            'payment_status' => 'required|in:pending,paid,failed',
             'payment_method' => 'required|string',
-            'order_status' => 'required|in:pending,processing,shipped,delivered,cancelled,refunded',
+            'order_status' => 'required|in:pending,confirmed,processing,shipped,delivered,cancelled',
             'carrier' => 'nullable|string|max:100',
             'tracking_code' => 'nullable|string|max:100',
             'shipping_amount' => 'nullable|numeric|min:0',
@@ -229,165 +285,195 @@ class AdminOrderController extends Controller
             'notes' => 'nullable|string',
         ]);
 
-        $subtotal = 0;
-        $orderItemsData = [];
-        $overriddenItems = [];
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('adminordercreate:' . trim((string) $rawIdemKey)) : null;
 
-        foreach ($validated['items'] as $item) {
-            $product = Product::with(['primaryImage', 'images'])->findOrFail($item['product_id']);
-            $cataloguePrice = (float) $product->price;
-            $variant = null;
-            if (!empty($item['variant_id'])) {
-                $variant = ProductVariant::where('id', $item['variant_id'])->where('product_id', $product->id)->firstOrFail();
-                if (!$variant->is_active) {
-                    throw \Illuminate\Validation\ValidationException::withMessages([
-                        'items' => ["The selected variant '{$variant->name}' is inactive and cannot be ordered."],
-                    ]);
-                }
-                $cataloguePrice = (float) $variant->effective_price;
-            }
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            $validated,
+            function () use ($request, $validated) {
+                try {
+                    return DB::transaction(function () use ($request, $validated) {
+            $subtotal = 0;
+            $orderItemsData = [];
+            $overriddenItems = [];
 
-            $submittedPrice = isset($item['unit_price']) ? round((float) $item['unit_price'], 2) : null;
-            $unitPrice = $cataloguePrice;
-            $isOverridden = false;
-            $overrideReason = null;
-
-            if ($submittedPrice !== null && abs($submittedPrice - $cataloguePrice) > 0.001) {
-                // Check permission: user must have 'orders.price_override' or be Super Admin / Admin
-                $user = $request->user();
-                if (!$user->isSuperAdmin() && !$user->isAdmin() && !$user->hasPermission('orders.price_override')) {
-                    abort(403, 'Unauthorized price override. Missing required permission: orders.price_override');
+            foreach ($validated['items'] as $item) {
+                $product = Product::with(['primaryImage', 'images'])->where('id', $item['product_id'])->lockForUpdate()->firstOrFail();
+                $cataloguePrice = (float) $product->price;
+                $variant = null;
+                if (!empty($item['variant_id'])) {
+                    $variant = ProductVariant::where('id', $item['variant_id'])->where('product_id', $product->id)->lockForUpdate()->firstOrFail();
+                    if (!$variant->is_active) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'items' => ["The selected variant '{$variant->name}' is inactive and cannot be ordered."],
+                        ]);
+                    }
+                    $cataloguePrice = (float) $variant->effective_price;
                 }
 
-                // Zero-price protection
-                if ($submittedPrice <= 0) {
-                    throw \Illuminate\Validation\ValidationException::withMessages([
-                        'items' => ["Zero-dollar or negative price overrides are strictly prohibited without administrative authorization."],
-                    ]);
+                $submittedPrice = isset($item['unit_price']) ? round((float) $item['unit_price'], 2) : null;
+                $unitPrice = $cataloguePrice;
+                $isOverridden = false;
+                $overrideReason = null;
+
+                if ($submittedPrice !== null && abs($submittedPrice - $cataloguePrice) > 0.001) {
+                    // Check permission: user must have 'orders.price_override' or be Super Admin / Admin
+                    $user = $request->user();
+                    if (!$user->isSuperAdmin() && !$user->isAdmin() && !$user->hasPermission('orders.price_override')) {
+                        abort(403, 'Unauthorized price override. Missing required permission: orders.price_override');
+                    }
+
+                    // Zero-price protection
+                    if ($submittedPrice <= 0) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'items' => ["Zero-dollar or negative price overrides are strictly prohibited without administrative authorization."],
+                        ]);
+                    }
+
+                    // Mandatory reason (minimum 5 characters)
+                    $reason = trim($item['price_override_reason'] ?? ($request->input('price_override_reason') ?? ''));
+                    if (strlen($reason) < 5) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'items' => ["A valid price override reason (minimum 5 characters) is required when modifying catalogue prices."],
+                        ]);
+                    }
+
+                    $isOverridden = true;
+                    $overrideReason = $reason;
+                    $unitPrice = $submittedPrice;
+                    $overriddenItems[] = [
+                        'product_name' => $product->name,
+                        'catalogue_price' => $cataloguePrice,
+                        'override_price' => $unitPrice,
+                        'reason' => $overrideReason,
+                    ];
                 }
 
-                // Mandatory reason (minimum 5 characters)
-                $reason = trim($item['price_override_reason'] ?? ($request->input('price_override_reason') ?? ''));
-                if (strlen($reason) < 5) {
-                    throw \Illuminate\Validation\ValidationException::withMessages([
-                        'items' => ["A valid price override reason (minimum 5 characters) is required when modifying catalogue prices."],
-                    ]);
-                }
+                $quantity = (int) $item['quantity'];
+                $totalPrice = round($unitPrice * $quantity, 2);
+                $subtotal += $totalPrice;
 
-                $isOverridden = true;
-                $overrideReason = $reason;
-                $unitPrice = $submittedPrice;
-                $overriddenItems[] = [
+                $orderItemsData[] = [
+                    'product_id' => $product->id,
+                    'variant_id' => $variant?->id,
                     'product_name' => $product->name,
-                    'catalogue_price' => $cataloguePrice,
-                    'override_price' => $unitPrice,
-                    'reason' => $overrideReason,
+                    'product_sku' => $variant ? $variant->sku : $product->sku,
+                    'product_image' => $product->primaryImage?->image_url ?? $product->images?->first()?->image_url,
+                    'variant_name' => $variant?->name,
+                    'variant_attributes' => $variant?->variant_attributes,
+                    'unit_price' => $unitPrice,
+                    'original_unit_price' => $cataloguePrice,
+                    'is_price_overridden' => $isOverridden,
+                    'override_reason' => $overrideReason,
+                    'quantity' => $quantity,
+                    'total_price' => $totalPrice,
                 ];
             }
 
-            $quantity = (int) $item['quantity'];
-            $totalPrice = round($unitPrice * $quantity, 2);
-            $subtotal += $totalPrice;
+            $shipping = (float) ($validated['shipping_amount'] ?? 0);
+            $tax = (float) ($validated['tax_amount'] ?? (Setting::isVatEnabled() ? round($subtotal * (Setting::getVatRate() / 100), 2) : 0.00));
+            $discount = (float) ($validated['discount_amount'] ?? 0);
+            $totalAmount = max(0, $subtotal + $shipping + $tax - $discount);
 
-            // Reduce stock
-            $product->decrement('stock_quantity', $quantity);
-            if ($variant) {
-                $variant->decrement('stock_quantity', $quantity);
+            $orderNumber = DocumentSequenceService::nextOrderNumber();
+            $attribution = OrderAttributionService::resolveFromRequest($request, [], 'admin');
+
+            $order = Order::create([
+                'user_id' => $validated['user_id'] ?? null,
+                'order_number' => $orderNumber,
+                'order_source' => 'admin',
+                ...$attribution,
+                'customer_name' => $validated['customer_name'],
+                'customer_email' => $validated['customer_email'],
+                'customer_phone' => $validated['customer_phone'] ?? null,
+                'shipping_address' => $validated['shipping_address'],
+                'subtotal' => $subtotal,
+                'tax_amount' => $tax,
+                'shipping_amount' => $shipping,
+                'discount_amount' => $discount,
+                'total_amount' => $totalAmount,
+                'payment_status' => $validated['payment_status'],
+                'payment_method' => $validated['payment_method'],
+                'order_status' => $validated['order_status'],
+                'carrier' => $validated['carrier'] ?? null,
+                'tracking_code' => $validated['tracking_code'] ?? null,
+                'notes' => $validated['notes'] ?? 'Order created via Admin Console.',
+                'ip_address' => $request->ip(),
+                'shipped_at' => $validated['order_status'] === 'shipped' ? now() : null,
+                'delivered_at' => $validated['order_status'] === 'delivered' ? now() : null,
+            ]);
+
+            foreach ($orderItemsData as $itemData) {
+                $order->items()->create($itemData);
             }
 
-            $orderItemsData[] = [
-                'product_id' => $product->id,
-                'variant_id' => $variant?->id,
-                'product_name' => $product->name,
-                'product_sku' => $variant ? $variant->sku : $product->sku,
-                'product_image' => $product->primaryImage?->image_url ?? $product->images?->first()?->image_url,
-                'variant_name' => $variant?->name,
-                'variant_attributes' => $variant?->variant_attributes,
-                'unit_price' => $unitPrice,
-                'original_unit_price' => $cataloguePrice,
-                'is_price_overridden' => $isOverridden,
-                'override_reason' => $overrideReason,
-                'quantity' => $quantity,
-                'total_price' => $totalPrice,
-            ];
-        }
+            // Issue persisted immutable SalesInvoice snapshot 1:1 with order
+            app(SalesInvoiceService::class)->issueForOrder($order, $request->user()?->id);
 
-        $shipping = (float) ($validated['shipping_amount'] ?? 0);
-        $tax = (float) ($validated['tax_amount'] ?? (Setting::isVatEnabled() ? round($subtotal * (Setting::getVatRate() / 100), 2) : 0.00));
-        $discount = (float) ($validated['discount_amount'] ?? 0);
-        $totalAmount = max(0, $subtotal + $shipping + $tax - $discount);
+            // Fulfill FIFO COGS and decrement inventory once (unless created cancelled)
+            if ($order->order_status !== 'cancelled') {
+                $order = \App\Services\InventoryCostingService::fulfillOrderAndComputeCogs($order);
+            }
 
-        $orderNumber = 'ORD-' . strtoupper(Str::random(8));
+            // Record initial payment BEFORE/WITH Sale JE alignment:
+            // - If pre-delivery (pending/processing/shipped): Dr Cash/Bank/MFS -> Cr 2020 (Advance)
+            // - If delivered & paid: Dr Cash/Bank/MFS -> Cr 2020, and postOrderSale() Dr 2020 -> Cr Revenue (net 2020=0, 1100=0)
+            if ($order->payment_status === 'paid' && $order->total_amount > 0) {
+                $order->payments()->create([
+                    'payment_number' => \App\Models\OrderPayment::generatePaymentNumber(),
+                    'payment_method' => $order->payment_method ?: 'cash',
+                    'provider' => 'manual',
+                    'amount' => $order->total_amount,
+                    'currency' => 'BDT',
+                    'status' => 'completed',
+                    'type' => 'full_payment',
+                    'collected_at' => now(),
+                    'notes' => 'Initial payment upon admin order creation',
+                    'created_by_user_id' => $request->user()?->id,
+                ]);
+            }
 
-        $order = Order::create([
-            'user_id' => $validated['user_id'] ?? null,
-            'order_number' => $orderNumber,
-            'customer_name' => $validated['customer_name'],
-            'customer_email' => $validated['customer_email'],
-            'customer_phone' => $validated['customer_phone'] ?? null,
-            'shipping_address' => $validated['shipping_address'],
-            'subtotal' => $subtotal,
-            'tax_amount' => $tax,
-            'shipping_amount' => $shipping,
-            'discount_amount' => $discount,
-            'total_amount' => $totalAmount,
-            'payment_status' => $validated['payment_status'],
-            'payment_method' => $validated['payment_method'],
-            'order_status' => $validated['order_status'],
-            'carrier' => $validated['carrier'] ?? null,
-            'tracking_code' => $validated['tracking_code'] ?? null,
-            'notes' => $validated['notes'] ?? 'Order created via Admin Console.',
-            'ip_address' => $request->ip(),
-            'shipped_at' => $validated['order_status'] === 'shipped' ? now() : null,
-            'delivered_at' => $validated['order_status'] === 'delivered' ? now() : null,
-        ]);
+            // If created directly as delivered, recognize Revenue & AR/Clearing/2020 on GL
+            if ($order->order_status === 'delivered') {
+                AccountingService::postOrderSale($order);
+            }
 
-        foreach ($orderItemsData as $itemData) {
-            $order->items()->create($itemData);
-        }
+            app(SalesInvoiceService::class)->syncPaymentStatusSnapshot($order);
 
-        // If order was marked as paid on creation, record initial payment in ledger
-        if ($order->payment_status === 'paid' && $order->total_amount > 0) {
-            $order->payments()->create([
-                'payment_number' => \App\Models\OrderPayment::generatePaymentNumber(),
-                'payment_method' => $order->payment_method ?: 'cash',
-                'provider' => 'manual',
-                'amount' => $order->total_amount,
-                'currency' => 'BDT',
-                'status' => 'completed',
-                'type' => 'full_payment',
-                'collected_at' => now(),
-                'notes' => 'Initial payment upon admin order creation',
-                'created_by_user_id' => $request->user()?->id,
-            ]);
-        }
+            if (!empty($overriddenItems)) {
+                AuditLog::log(
+                    $request->user(),
+                    'order.price_override',
+                    'Order',
+                    $order->id,
+                    "Admin {$request->user()->name} applied price override(s) on Order #{$order->order_number}.",
+                    null,
+                    ['overrides' => $overriddenItems]
+                );
+            }
 
-        if (!empty($overriddenItems)) {
             AuditLog::log(
                 $request->user(),
-                'order.price_override',
+                'order.created',
                 'Order',
                 $order->id,
-                "Admin {$request->user()->name} applied price override(s) on Order #{$order->order_number}.",
+                "Created order #{$order->order_number} for customer {$order->customer_name} (Total: \${$order->total_amount}).",
                 null,
-                ['overrides' => $overriddenItems]
+                $order->toArray()
             );
-        }
 
-        AuditLog::log(
-            $request->user(),
-            'order.created',
-            'Order',
-            $order->id,
-            "Created order #{$order->order_number} for customer {$order->customer_name} (Total: \${$order->total_amount}).",
-            null,
-            $order->toArray()
+            return response()->json([
+                'message' => "Order {$order->order_number} created successfully.",
+                'order' => $order->load(['items.product', 'user', 'salesInvoice', 'payments']),
+            ], 201);
+                    });
+                } catch (\InvalidArgumentException|\LogicException $e) {
+                    return response()->json(['message' => $e->getMessage()], 422);
+                }
+            },
+            $request->user()?->id
         );
-
-        return response()->json([
-            'message' => "Order {$order->order_number} created successfully.",
-            'order' => $order->load(['items.product', 'user']),
-        ], 201);
     }
 
     public function update(Request $request, int $id): JsonResponse
@@ -400,11 +486,13 @@ class AdminOrderController extends Controller
         $oldPaymentStatus = $order->payment_status;
 
         $validated = $request->validate([
+            'order_number' => 'prohibited',
+            'invoice_number' => 'prohibited',
             'customer_name' => 'sometimes|required|string|max:255',
             'customer_email' => 'sometimes|required|email|max:255',
             'customer_phone' => 'nullable|string|max:30',
-            'order_status' => 'sometimes|required|in:pending,confirmed,processing,shipped,delivered,cancelled,refunded',
-            'payment_status' => 'sometimes|required|in:pending,paid,failed,refunded',
+            'order_status' => 'sometimes|required|in:pending,confirmed,processing,shipped,delivered,cancelled',
+            'payment_status' => 'sometimes|required|in:pending,paid,failed',
             'carrier' => 'nullable|string|max:100',
             'tracking_code' => 'nullable|string|max:100',
             'notes' => 'nullable|string',
@@ -433,17 +521,27 @@ class AdminOrderController extends Controller
             }
 
             if ($newStatus === 'cancelled' && $oldStatus !== 'cancelled') {
-                $this->restoreOrderInventory($order, 'cancellation');
-                AccountingService::postOrderCancellation($order);
-                PromotionEngine::reverseOrderRedemptions($order, "Order cancelled by {$request->user()->name}");
-                OrderTimelineService::recordEvent(
-                    order: $order,
-                    eventType: 'cancelled',
-                    title: 'Order Cancelled',
-                    description: "Order marked as cancelled by {$request->user()->name}. Inventory, promotions, and accounting reversed.",
-                    actorName: $request->user()->name,
-                    iconType: 'x'
-                );
+                DB::transaction(function () use ($order, $request) {
+                    $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->with('items')->firstOrFail();
+                    if ($lockedOrder->order_status === 'cancelled') {
+                        return;
+                    }
+                    $this->restoreOrderInventory($lockedOrder, 'cancellation');
+                    if ((float) ($lockedOrder->store_credit_amount ?? 0) > 0) {
+                        StoreCreditService::refundOrderCredit($lockedOrder, "Store credit restored on cancellation of Order #{$lockedOrder->order_number}");
+                    }
+                    AccountingService::postOrderCancellation($lockedOrder);
+                    PromotionEngine::reverseOrderRedemptions($lockedOrder, "Order cancelled by {$request->user()->name}");
+                    app(SalesInvoiceService::class)->cancelForOrder($lockedOrder, "Order cancelled by {$request->user()->name}");
+                    OrderTimelineService::recordEvent(
+                        order: $lockedOrder,
+                        eventType: 'cancelled',
+                        title: 'Order Cancelled',
+                        description: "Order marked as cancelled by {$request->user()->name}. Inventory, promotions, and accounting reversed.",
+                        actorName: $request->user()->name,
+                        iconType: 'x'
+                    );
+                });
             }
         }
 
@@ -451,6 +549,10 @@ class AdminOrderController extends Controller
         if (isset($validated['payment_status']) && $validated['payment_status'] !== $oldPaymentStatus) {
             $newPaymentStatus = $validated['payment_status'];
             if ($newPaymentStatus === 'paid') {
+                if (($validated['order_status'] ?? $oldStatus) === 'cancelled' || $oldStatus === 'cancelled') {
+                    return response()->json(['message' => 'Cannot mark a cancelled order as paid.'], 422);
+                }
+
                 $isCod = in_array(strtolower($order->payment_method), ['cash_on_delivery', 'cod', 'cash', 'pos_cash']);
                 if (!$isCod) {
                     return response()->json([
@@ -461,23 +563,46 @@ class AdminOrderController extends Controller
                     ], 422);
                 }
 
-                $order->recordPayment(
-                    amount: (float) $order->total_amount,
-                    paymentMethod: 'cash_on_delivery',
-                    type: 'collection',
-                    provider: 'manual',
-                    transactionId: null,
-                    notes: "Cash on delivery marked collected by " . $request->user()->name,
-                    userId: $request->user()->id,
-                    status: 'completed'
-                );
+                DB::transaction(function () use ($order, $request) {
+                    $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+                    $outstanding = round((float) $lockedOrder->outstanding_balance, 2);
+                    if ($outstanding > 0) {
+                        $lockedOrder->recordPayment(
+                            amount: $outstanding,
+                            paymentMethod: 'cash_on_delivery',
+                            type: 'collection',
+                            provider: 'manual',
+                            transactionId: null,
+                            notes: "Cash on delivery marked collected by " . $request->user()->name,
+                            userId: $request->user()->id,
+                            status: 'completed'
+                        );
+                    } else {
+                        $lockedOrder->recalculatePaymentStatus();
+                    }
+                });
+                $order->refresh();
                 unset($validated['payment_status']);
+            } elseif ((float) $order->paid_amount > 0 || in_array($oldPaymentStatus, ['paid', 'partially_refunded', 'refunded'], true)) {
+                return response()->json([
+                    'message' => "Cannot overwrite payment status to '{$newPaymentStatus}' on an order with recorded collections or refunds.",
+                    'errors' => [
+                        'payment_status' => ["Payment status cannot be reset to '{$newPaymentStatus}' after collections or refunds."],
+                    ],
+                ], 422);
             }
         }
 
-        $order->fill($validated);
-        $wasDirty = $order->isDirty();
-        $order->save();
+        try {
+            $wasDirty = DB::transaction(function () use ($order, $validated) {
+                $order->fill($validated);
+                $dirty = $order->isDirty();
+                $order->save();
+                return $dirty;
+            });
+        } catch (\RuntimeException | \InvalidArgumentException | \LogicException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         if ($wasDirty) {
             AuditLog::log(
@@ -506,10 +631,12 @@ class AdminOrderController extends Controller
         $oldPaymentStatus = $order->payment_status;
 
         $validated = $request->validate([
-            'order_status' => 'required|in:pending,confirmed,processing,shipped,delivered,cancelled,refunded',
+            'order_number' => 'prohibited',
+            'invoice_number' => 'prohibited',
+            'order_status' => 'required|in:pending,confirmed,processing,shipped,delivered,cancelled',
             'carrier' => 'nullable|string|max:100',
             'tracking_code' => 'nullable|string|max:100',
-            'payment_status' => 'nullable|in:pending,paid,failed,refunded',
+            'payment_status' => 'nullable|in:pending,paid,failed',
             'notes' => 'nullable|string',
         ]);
 
@@ -533,6 +660,10 @@ class AdminOrderController extends Controller
             $newPaymentStatus = $validated['payment_status'];
 
             if ($newPaymentStatus === 'paid') {
+                if ($newStatus === 'cancelled' || $oldStatus === 'cancelled') {
+                    return response()->json(['message' => 'Cannot mark a cancelled order as paid.'], 422);
+                }
+
                 $isCod = in_array(strtolower($order->payment_method), ['cash_on_delivery', 'cod', 'cash', 'pos_cash']);
                 if (!$isCod) {
                     return response()->json([
@@ -543,19 +674,36 @@ class AdminOrderController extends Controller
                     ], 422);
                 }
 
-                // For COD, record payment ledger entry
-                $order->recordPayment(
-                    amount: (float) $order->total_amount,
-                    paymentMethod: 'cash_on_delivery',
-                    type: 'collection',
-                    provider: 'manual',
-                    transactionId: null,
-                    notes: "Cash on delivery marked collected by " . $request->user()->name,
-                    userId: $request->user()->id,
-                    status: 'completed'
-                );
+                // For COD, record remaining balance under row lock without over-collecting
+                DB::transaction(function () use ($order, $request) {
+                    $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+                    $outstanding = round((float) $lockedOrder->outstanding_balance, 2);
+                    if ($outstanding > 0) {
+                        $lockedOrder->recordPayment(
+                            amount: $outstanding,
+                            paymentMethod: 'cash_on_delivery',
+                            type: 'collection',
+                            provider: 'manual',
+                            transactionId: null,
+                            notes: "Cash on delivery marked collected by " . $request->user()->name,
+                            userId: $request->user()->id,
+                            status: 'completed'
+                        );
+                    } else {
+                        $lockedOrder->recalculatePaymentStatus();
+                    }
+                });
+                $order->refresh();
+            } elseif ((float) $order->paid_amount > 0 || in_array($oldPaymentStatus, ['paid', 'partially_refunded', 'refunded'], true)) {
+                return response()->json([
+                    'message' => "Cannot overwrite payment status to '{$newPaymentStatus}' on an order with recorded collections or refunds.",
+                    'errors' => [
+                        'payment_status' => ["Payment status cannot be reset to '{$newPaymentStatus}' after collections or refunds."],
+                    ],
+                ], 422);
             } else {
                 $order->update(['payment_status' => $newPaymentStatus]);
+                app(SalesInvoiceService::class)->syncPaymentStatusSnapshot($order);
             }
         }
 
@@ -567,19 +715,29 @@ class AdminOrderController extends Controller
             $order->delivered_at = now();
         }
 
-        // If transitioning to cancelled from non-delivered, restore variant stock, reverse accounting & promotions
+        // If transitioning to cancelled from non-delivered, restore variant stock, store credit, accounting & promotions
         if ($newStatus === 'cancelled' && $oldStatus !== 'cancelled') {
-            $this->restoreOrderInventory($order, 'cancellation');
-            AccountingService::postOrderCancellation($order);
-            PromotionEngine::reverseOrderRedemptions($order, "Order cancelled by {$request->user()->name}");
-            OrderTimelineService::recordEvent(
-                order: $order,
-                eventType: 'cancelled',
-                title: 'Order Cancelled',
-                description: "Order marked as cancelled by {$request->user()->name}. Inventory, promotions, and accounting reversed.",
-                actorName: $request->user()->name,
-                iconType: 'x'
-            );
+            DB::transaction(function () use ($order, $request) {
+                $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->with('items')->firstOrFail();
+                if ($lockedOrder->order_status === 'cancelled') {
+                    return;
+                }
+                $this->restoreOrderInventory($lockedOrder, 'cancellation');
+                if ((float) ($lockedOrder->store_credit_amount ?? 0) > 0) {
+                    StoreCreditService::refundOrderCredit($lockedOrder, "Store credit restored on cancellation of Order #{$lockedOrder->order_number}");
+                }
+                AccountingService::postOrderCancellation($lockedOrder);
+                PromotionEngine::reverseOrderRedemptions($lockedOrder, "Order cancelled by {$request->user()->name}");
+                app(SalesInvoiceService::class)->cancelForOrder($lockedOrder, "Order cancelled by {$request->user()->name}");
+                OrderTimelineService::recordEvent(
+                    order: $lockedOrder,
+                    eventType: 'cancelled',
+                    title: 'Order Cancelled',
+                    description: "Order marked as cancelled by {$request->user()->name}. Inventory, promotions, and accounting reversed.",
+                    actorName: $request->user()->name,
+                    iconType: 'x'
+                );
+            });
         } elseif ($newStatus === 'confirmed' && $oldStatus !== 'confirmed') {
             OrderTimelineService::recordEvent(
                 order: $order,
@@ -600,12 +758,18 @@ class AdminOrderController extends Controller
             );
         }
 
-        $order->update([
-            'order_status' => $newStatus,
-            'carrier' => $validated['carrier'] ?? $order->carrier,
-            'tracking_code' => $validated['tracking_code'] ?? $order->tracking_code,
-            'notes' => $validated['notes'] ?? $order->notes,
-        ]);
+        try {
+            DB::transaction(function () use ($order, $newStatus, $validated) {
+                $order->update([
+                    'order_status' => $newStatus,
+                    'carrier' => $validated['carrier'] ?? $order->carrier,
+                    'tracking_code' => $validated['tracking_code'] ?? $order->tracking_code,
+                    'notes' => $validated['notes'] ?? $order->notes,
+                ]);
+            });
+        } catch (\RuntimeException | \InvalidArgumentException | \LogicException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         AuditLog::log(
             $request->user(),
@@ -624,118 +788,223 @@ class AdminOrderController extends Controller
     }
 
     /**
-     * Record cash on delivery collection or manual payment.
+     * Record cash on delivery collection or manual payment under row lock and overpayment guards.
      */
     public function recordPayment(Request $request, int $id): JsonResponse
     {
         $this->checkPermission($request, 'orders.manage');
 
-        $order = Order::findOrFail($id);
-
         $validated = $request->validate([
             'amount' => 'nullable|numeric|min:0.01',
+            'reference' => 'nullable|string|max:100',
+            'reference_number' => 'nullable|string|max:100',
             'notes' => 'nullable|string|max:500',
         ]);
 
-        $isCod = in_array(strtolower($order->payment_method), ['cash_on_delivery', 'cod', 'cash', 'pos_cash']);
-        if (!$isCod) {
-            return response()->json([
-                'message' => 'Online payment cannot be manually marked as paid without gateway verification.',
-                'errors' => [
-                    'payment_method' => ['Online payment orders require verified gateway provider confirmation.']
-                ]
-            ], 422);
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('orderpay:' . $id . ':' . trim((string) $rawIdemKey)) : null;
+        $fingerprintPayload = array_merge(
+            collect($validated)->except(['idempotency_key'])->all(),
+            ['order_id' => $id]
+        );
+
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            $fingerprintPayload,
+            function () use ($request, $id, $validated) {
+                return DB::transaction(function () use ($request, $id, $validated) {
+                    $order = Order::where('id', $id)->lockForUpdate()->firstOrFail();
+
+                    if (in_array($order->order_status, ['cancelled', 'refunded'], true) || $order->payment_status === 'refunded') {
+                        return response()->json([
+                            'message' => "Cannot record payment for a {$order->order_status} or refunded order.",
+                        ], 422);
+                    }
+
+                    $isCod = in_array(strtolower((string) $order->payment_method), ['cash_on_delivery', 'cod', 'cash', 'pos_cash'], true);
+                    if (!$isCod) {
+                        return response()->json([
+                            'message' => 'Online payment cannot be manually marked as paid without gateway verification.',
+                            'errors' => [
+                                'payment_method' => ['Online payment orders require verified gateway provider confirmation.'],
+                            ],
+                        ], 422);
+                    }
+
+                    $outstanding = round((float) $order->outstanding_balance, 2);
+                    $requestedAmount = isset($validated['amount'])
+                        ? round((float) $validated['amount'], 2)
+                        : $outstanding;
+
+                    if ((float) $order->total_amount > 0 && ($outstanding <= 0 || $requestedAmount > ($outstanding + 0.01))) {
+                        return response()->json([
+                            'message' => $outstanding <= 0
+                                ? "Order #{$order->order_number} is already fully paid."
+                                : "Payment amount (৳{$requestedAmount}) exceeds remaining outstanding balance (৳{$outstanding}).",
+                        ], 422);
+                    }
+
+                    if ($requestedAmount <= 0) {
+                        return response()->json([
+                            'message' => 'Payment amount must be greater than zero.',
+                        ], 422);
+                    }
+
+                    $reference = $validated['reference_number'] ?? $validated['reference'] ?? null;
+                    $paymentType = ($requestedAmount + 0.01 >= $outstanding) ? 'full_payment' : 'partial_payment';
+
+                    $payment = $order->recordPayment(
+                        amount: $requestedAmount,
+                        paymentMethod: 'cash_on_delivery',
+                        type: $paymentType,
+                        provider: 'manual',
+                        transactionId: $reference,
+                        notes: $validated['notes'] ?? ("COD collection recorded by " . $request->user()->name),
+                        userId: $request->user()->id,
+                        status: 'completed'
+                    );
+
+                    AuditLog::log(
+                        $request->user(),
+                        'order.payment_recorded',
+                        'Order',
+                        $order->id,
+                        "Recorded COD payment of ৳{$requestedAmount} for Order #{$order->order_number}.",
+                        null,
+                        $payment->toArray()
+                    );
+
+                    OrderTimelineService::recordEvent(
+                        order: $order,
+                        eventType: 'accounting_adjusted',
+                        title: "Payment Collected (৳" . number_format($requestedAmount, 2) . ")",
+                        description: "Cash on delivery payment of ৳" . number_format($requestedAmount, 2) . " received and verified by {$request->user()->name}.",
+                        actorName: $request->user()->name,
+                        iconType: 'dollar'
+                    );
+
+                    return response()->json([
+                        'message' => "Payment of ৳{$requestedAmount} recorded successfully for Order #{$order->order_number}.",
+                        'payment' => $payment,
+                        'order' => $order->fresh(['items', 'user', 'payments', 'shipments', 'salesInvoice']),
+                    ]);
+                });
+            },
+            $request->user()?->id
+        );
+    }
+
+    private function archivalBlockReason(Order $order): ?string
+    {
+        if (in_array($order->order_status, ['delivered', 'refunded', 'returned'], true)) {
+            return "Order #{$order->order_number} is '{$order->order_status}' with an issued invoice and cannot be archived/deleted.";
         }
 
-        $amount = (float) ($validated['amount'] ?? $order->outstanding_balance);
-        if ($amount <= 0) {
-            $amount = (float) $order->total_amount;
+        if (
+            \App\Models\JournalEntry::where('reference_type', 'Order')
+                ->where('reference_id', $order->id)
+                ->where('status', 'posted')
+                ->where('is_reversed', false)
+                ->exists()
+        ) {
+            return "Order #{$order->order_number} has an active Sale Journal Entry and cannot be archived/deleted.";
         }
 
-        $payment = $order->recordPayment(
-            amount: $amount,
-            paymentMethod: 'cash_on_delivery',
-            type: 'collection',
-            provider: 'manual',
-            transactionId: null,
-            notes: $validated['notes'] ?? ("COD collection recorded by " . $request->user()->name),
-            userId: $request->user()->id,
-            status: 'completed'
-        );
+        if ((float) $order->paid_amount > 0 || (float) ($order->amount_refunded ?? 0) > 0) {
+            return "Order #{$order->order_number} has completed payment/refund transactions and cannot be deleted; use refund or return workflows.";
+        }
 
-        AuditLog::log(
-            $request->user(),
-            'order.payment_recorded',
-            'Order',
-            $order->id,
-            "Recorded COD payment of ৳{$amount} for Order #{$order->order_number}.",
-            null,
-            $payment->toArray()
-        );
+        if ((float) ($order->non_cash_credited_amount ?? 0) > 0) {
+            return "Order #{$order->order_number} has approved non-cash receivable credits (৳" . number_format((float) $order->non_cash_credited_amount, 2) . ") and cannot be archived.";
+        }
 
-        OrderTimelineService::recordEvent(
-            order: $order,
-            eventType: 'accounting_adjusted',
-            title: "Payment Collected (৳" . number_format($amount, 2) . ")",
-            description: "Cash on delivery payment of ৳" . number_format($amount, 2) . " received and verified by {$request->user()->name}.",
-            actorName: $request->user()->name,
-            iconType: 'dollar'
-        );
+        if ($order->adjustments()->whereIn('status', ['issued', 'reversed'])->exists()) {
+            return "Order #{$order->order_number} has issued or reversed RefundAdjustment documents (ADJ-*) that must be preserved for financial traceability.";
+        }
 
-        return response()->json([
-            'message' => "Payment of ৳{$amount} recorded successfully for Order #{$order->order_number}.",
-            'payment' => $payment,
-            'order' => $order->fresh(['items', 'user', 'payments', 'shipments']),
-        ]);
+        if ($order->adjustments()->whereIn('status', ['draft', 'pending_approval'])->exists()) {
+            return "Order #{$order->order_number} has open draft or pending-approval RefundAdjustment documents; cancel those drafts first before archiving.";
+        }
+
+        if (
+            \App\Models\JournalEntry::where('reference_type', 'OrderCancellation')
+                ->where('reference_id', $order->id)
+                ->where('status', 'posted')
+                ->where('is_reversed', false)
+                ->exists()
+        ) {
+            return "Order #{$order->order_number} has active cancellation Journal Entries on the General Ledger and cannot be archived.";
+        }
+
+        if ($order->returns()->where('status', '!=', 'cancelled')->exists()) {
+            return "Order #{$order->order_number} has active return/RTO records that must be preserved.";
+        }
+
+        return null;
     }
 
     public function destroy(Request $request, int $id): JsonResponse
     {
         $this->checkPermission($request, 'orders.manage');
 
-        $order = Order::with('items')->findOrFail($id);
-        $orderNumber = $order->order_number;
-        $oldValues = $order->toArray();
+        try {
+            $orderNumber = DB::transaction(function () use ($request, $id) {
+                $order = Order::with('items')->where('id', $id)->lockForUpdate()->firstOrFail();
 
-        DB::transaction(function () use ($order, $request, $id, $orderNumber, $oldValues) {
-            // If order was not already delivered/cancelled, restore stock, reverse accounting & promotions
-            if (!in_array($order->order_status, ['cancelled', 'refunded', 'returned', 'delivered'])) {
-                $this->restoreOrderInventory($order, 'archival');
-                AccountingService::postOrderCancellation($order);
-                PromotionEngine::reverseOrderRedemptions($order, "Order archived/deleted by {$request->user()->name}");
-            }
+                if ($blockReason = $this->archivalBlockReason($order)) {
+                    throw new \InvalidArgumentException($blockReason);
+                }
 
-            OrderTimelineService::recordEvent(
-                order: $order,
-                eventType: 'cancelled',
-                title: 'Order Archived / Soft-Deleted',
-                description: "Order was safely archived by {$request->user()->name}. Financial history preserved.",
-                actorName: $request->user()->name,
-                iconType: 'x'
-            );
+                $orderNumber = $order->order_number;
+                $oldValues = $order->toArray();
 
-            $order->items()->delete();
-            $order->delete(); // Soft delete preserves foreign keys and journal entries
+                if ($order->order_status !== 'cancelled') {
+                    $this->restoreOrderInventory($order, 'archival');
+                    if ((float) ($order->store_credit_amount ?? 0) > 0) {
+                        StoreCreditService::refundOrderCredit($order, "Store credit restored on archival of Order #{$orderNumber}");
+                    }
+                    AccountingService::postOrderCancellation($order);
+                    PromotionEngine::reverseOrderRedemptions($order, "Order archived/deleted by {$request->user()->name}");
+                }
+                app(SalesInvoiceService::class)->cancelForOrder($order, "Originating order archived by {$request->user()->name}");
+                app(GuestOrderAccessService::class)->revokeAllForOrder($order);
 
-            AuditLog::log(
-                $request->user(),
-                'order.deleted',
-                'Order',
-                $id,
-                "Archived (soft-deleted) order #{$orderNumber}.",
-                $oldValues,
-                null
-            );
-        });
+                OrderTimelineService::recordEvent(
+                    order: $order,
+                    eventType: 'cancelled',
+                    title: 'Order Archived / Soft-Deleted',
+                    description: "Order was safely archived by {$request->user()->name}. Financial history preserved.",
+                    actorName: $request->user()->name,
+                    iconType: 'x'
+                );
 
-        return response()->json([
-            'message' => "Order #{$orderNumber} deleted successfully.",
-        ]);
+                $order->items()->delete();
+                $order->delete(); // Soft delete preserves foreign keys and journal entries
+
+                AuditLog::log(
+                    $request->user(),
+                    'order.deleted',
+                    'Order',
+                    $id,
+                    "Archived (soft-deleted) order #{$orderNumber}.",
+                    $oldValues,
+                    null
+                );
+
+                return $orderNumber;
+            });
+
+            return response()->json([
+                'message' => "Order #{$orderNumber} deleted successfully.",
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
     }
 
     public function refund(Request $request, int $id): JsonResponse
     {
-        $this->checkPermission($request, 'orders.manage');
+        $this->checkPermission($request, 'orders.manage', 'finance.manage');
 
         $order = Order::with('items')->findOrFail($id);
 
@@ -743,25 +1012,35 @@ class AdminOrderController extends Controller
             'reason' => 'required|string|max:255',
             'restock' => 'boolean',
             'amount' => 'nullable|numeric|min:0.01',
-            'refund_method' => 'nullable|string|in:cash,bank_transfer,bkash,nagad,store_credit',
+            'refund_method' => 'nullable|string|in:cash,bank_transfer,bkash,nagad,rocket,store_credit',
         ]);
 
-        try {
-            $updatedOrder = app(\App\Services\OrderReturnService::class)->refundDirectOrder(
-                $order,
-                $validated,
-                $request->user()
-            );
-        } catch (\InvalidArgumentException $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-            ], 422);
-        }
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('orderrefund:' . $id . ':' . trim((string) $rawIdemKey)) : null;
 
-        return response()->json([
-            'message' => "Order {$order->order_number} successfully refunded.",
-            'order' => $updatedOrder,
-        ]);
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            array_merge($validated, ['order_id' => $id]),
+            function () use ($request, $order, $validated) {
+                try {
+                    $updatedOrder = app(\App\Services\OrderReturnService::class)->refundDirectOrder(
+                        $order,
+                        $validated,
+                        $request->user()
+                    );
+                } catch (\InvalidArgumentException $e) {
+                    return response()->json([
+                        'message' => $e->getMessage(),
+                    ], 422);
+                }
+
+                return response()->json([
+                    'message' => "Order {$order->order_number} successfully refunded.",
+                    'order' => $updatedOrder,
+                ]);
+            },
+            $request->user()?->id
+        );
     }
 
     public function bulkDestroy(Request $request): JsonResponse
@@ -773,50 +1052,66 @@ class AdminOrderController extends Controller
             'ids.*' => 'integer',
         ]);
 
-        $count = 0;
+        try {
+            $count = DB::transaction(function () use ($validated, $request) {
+                $orders = Order::with('items')->whereIn('id', $validated['ids'])->lockForUpdate()->get();
 
-        DB::transaction(function () use ($validated, $request, &$count) {
-            $orders = Order::with('items')->whereIn('id', $validated['ids'])->get();
-
-            foreach ($orders as $order) {
-                $orderNumber = $order->order_number;
-                $oldValues = $order->toArray();
-
-                if (!in_array($order->order_status, ['cancelled', 'refunded', 'returned', 'delivered'])) {
-                    $this->restoreOrderInventory($order, 'bulk_archival');
-                    AccountingService::postOrderCancellation($order);
-                    PromotionEngine::reverseOrderRedemptions($order, "Bulk archived by {$request->user()->name}");
+                foreach ($orders as $order) {
+                    if ($blockReason = $this->archivalBlockReason($order)) {
+                        throw new \InvalidArgumentException($blockReason);
+                    }
                 }
 
-                OrderTimelineService::recordEvent(
-                    order: $order,
-                    eventType: 'cancelled',
-                    title: 'Order Archived / Soft-Deleted',
-                    description: "Order was safely archived by {$request->user()->name}.",
-                    actorName: $request->user()->name,
-                    iconType: 'x'
-                );
+                $count = 0;
+                foreach ($orders as $order) {
+                    $orderNumber = $order->order_number;
+                    $oldValues = $order->toArray();
 
-                $order->items()->delete();
-                $order->delete(); // Soft delete
-                $count++;
+                    if ($order->order_status !== 'cancelled') {
+                        $this->restoreOrderInventory($order, 'bulk_archival');
+                        if ((float) ($order->store_credit_amount ?? 0) > 0) {
+                            StoreCreditService::refundOrderCredit($order, "Store credit restored on bulk archival of Order #{$orderNumber}");
+                        }
+                        AccountingService::postOrderCancellation($order);
+                        PromotionEngine::reverseOrderRedemptions($order, "Bulk archived by {$request->user()->name}");
+                    }
+                    app(SalesInvoiceService::class)->cancelForOrder($order, "Originating order bulk archived by {$request->user()->name}");
+                    app(GuestOrderAccessService::class)->revokeAllForOrder($order);
 
-                AuditLog::log(
-                    $request->user(),
-                    'order.deleted',
-                    'Order',
-                    $order->id,
-                    "Bulk archived order #{$orderNumber}.",
-                    $oldValues,
-                    null
-                );
-            }
-        });
+                    OrderTimelineService::recordEvent(
+                        order: $order,
+                        eventType: 'cancelled',
+                        title: 'Order Archived / Soft-Deleted',
+                        description: "Order was safely archived by {$request->user()->name}.",
+                        actorName: $request->user()->name,
+                        iconType: 'x'
+                    );
 
-        return response()->json([
-            'message' => "Successfully deleted {$count} order(s).",
-            'deleted_count' => $count,
-        ]);
+                    $order->items()->delete();
+                    $order->delete(); // Soft delete
+                    $count++;
+
+                    AuditLog::log(
+                        $request->user(),
+                        'order.deleted',
+                        'Order',
+                        $order->id,
+                        "Bulk archived order #{$orderNumber}.",
+                        $oldValues,
+                        null
+                    );
+                }
+
+                return $count;
+            });
+
+            return response()->json([
+                'message' => "Successfully deleted {$count} order(s).",
+                'deleted_count' => $count,
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
     }
 
     /**

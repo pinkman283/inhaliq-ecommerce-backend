@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use LogicException;
 
 class OrderPayment extends Model
 {
@@ -14,6 +15,7 @@ class OrderPayment extends Model
 
     protected $fillable = [
         'order_id',
+        'order_return_id',
         'payment_number',
         'payment_method',
         'provider',
@@ -32,9 +34,28 @@ class OrderPayment extends Model
         'collected_at' => 'datetime',
     ];
 
+    protected static function booted(): void
+    {
+        static::deleting(function (OrderPayment $payment) {
+            $hasJe = JournalEntry::where('reference_type', 'OrderPayment')
+                ->where('reference_id', $payment->id)
+                ->exists();
+            if ($hasJe || $payment->status === 'completed') {
+                throw new LogicException(
+                    "Completed or ledger-posted OrderPayment {$payment->payment_number} cannot be deleted."
+                );
+            }
+        });
+    }
+
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class);
+    }
+
+    public function orderReturn(): BelongsTo
+    {
+        return $this->belongsTo(OrderReturn::class, 'order_return_id');
     }
 
     public function createdByUser(): BelongsTo
@@ -43,14 +64,10 @@ class OrderPayment extends Model
     }
 
     /**
-     * Generate unique payment number: PAY-YYYYMMDD-XXXXXX
+     * Generate unique sequential payment number: PAY-YYYYMMDD-00000N
      */
     public static function generatePaymentNumber(): string
     {
-        do {
-            $number = 'PAY-' . now()->format('Ymd') . '-' . strtoupper(\Illuminate\Support\Str::random(6));
-        } while (self::where('payment_number', $number)->exists());
-
-        return $number;
+        return \App\Services\DocumentSequenceService::nextOrderPaymentNumber();
     }
 }

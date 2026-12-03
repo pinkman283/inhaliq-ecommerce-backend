@@ -19,6 +19,9 @@ class GoodsReceiptItem extends Model
         'quantity_received',
         'quantity_damaged',
         'quantity_rejected',
+        'quantity_returned',
+        'quantity_returned_billed',
+        'quantity_billed',
         'unit_cost',
         'total_cost',
     ];
@@ -27,6 +30,9 @@ class GoodsReceiptItem extends Model
         'quantity_received' => 'integer',
         'quantity_damaged' => 'integer',
         'quantity_rejected' => 'integer',
+        'quantity_returned' => 'integer',
+        'quantity_returned_billed' => 'integer',
+        'quantity_billed' => 'integer',
         'unit_cost' => 'float',
         'total_cost' => 'float',
     ];
@@ -54,5 +60,26 @@ class GoodsReceiptItem extends Model
     public function costLayers(): HasMany
     {
         return $this->hasMany(InventoryCostLayer::class);
+    }
+
+    public function supplierInvoiceItems(): HasMany
+    {
+        return $this->hasMany(SupplierInvoiceItem::class, 'goods_receipt_item_id');
+    }
+
+    public function purchaseReturnItems(): HasMany
+    {
+        return $this->hasMany(PurchaseReturnItem::class, 'goods_receipt_item_id');
+    }
+
+    public function getRemainingBillableQuantityAttribute(): int
+    {
+        $unbilledReturned = max(0, (int) $this->quantity_returned - (int) $this->quantity_returned_billed);
+        return max(0, (int) $this->quantity_received - $unbilledReturned - (int) $this->quantity_billed);
+    }
+
+    public function getRemainingReturnableQuantityAttribute(): int
+    {
+        return max(0, (int) $this->quantity_received - (int) $this->quantity_returned);
     }
 }

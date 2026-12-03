@@ -20,6 +20,11 @@ class FiscalYear extends Model
         'is_closed',
         'closed_at',
         'closed_by_user_id',
+        'closing_journal_entry_id',
+        'reopened_at',
+        'reopened_by_user_id',
+        'reopen_reason',
+        'closing_summary',
     ];
 
     protected $casts = [
@@ -27,6 +32,8 @@ class FiscalYear extends Model
         'end_date' => 'date',
         'is_closed' => 'boolean',
         'closed_at' => 'datetime',
+        'reopened_at' => 'datetime',
+        'closing_summary' => 'array',
     ];
 
     public function periods(): HasMany
@@ -37,6 +44,16 @@ class FiscalYear extends Model
     public function closedByUser(): BelongsTo
     {
         return $this->belongsTo(User::class, 'closed_by_user_id');
+    }
+
+    public function reopenedByUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'reopened_by_user_id');
+    }
+
+    public function closingJournalEntry(): BelongsTo
+    {
+        return $this->belongsTo(JournalEntry::class, 'closing_journal_entry_id');
     }
 
     /**

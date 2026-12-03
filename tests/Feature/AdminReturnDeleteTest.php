@@ -9,11 +9,13 @@ use App\Models\OrderReturn;
 use App\Models\OrderReturnItem;
 use App\Models\Product;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AdminReturnDeleteTest extends TestCase
 {
+    use DatabaseTransactions;
     private function createAdmin(): User
     {
         return User::firstOrCreate(

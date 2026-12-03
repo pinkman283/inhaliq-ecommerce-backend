@@ -161,24 +161,14 @@ class CourierWebhookController extends Controller
 
             $shipment->update($updates);
 
-            // Commercial Order Updates
-            $order = $shipment->order;
+            // Commercial Order Updates under pessimistic lock
+            $order = $shipment->order_id
+                ? Order::where('id', $shipment->order_id)->lockForUpdate()->first()
+                : null;
             if ($order) {
                 if ($newStatus === 'delivered') {
                     $collected = (float) ($event->collectedAmount ?? $shipment->cod_amount);
-                    $orderUpdates = [
-                        'order_status' => 'delivered',
-                        'delivered_at' => now(),
-                        'amount_collected_courier' => $collected,
-                    ];
-                    if (in_array(strtolower($order->payment_method ?? ''), ['cash_on_delivery', 'cod'])) {
-                        if ($collected >= (float) $order->total_amount) {
-                            $orderUpdates['payment_status'] = 'paid';
-                        } elseif ($collected > 0) {
-                            $orderUpdates['payment_status'] = 'partially_paid';
-                        }
-                    }
-                    $order->update($orderUpdates);
+                    $this->courierManager->applyDeliveredCodCollection($order, $shipment, $collected);
                 } elseif (in_array($newStatus, ['returned', 'return_initiated'])) {
                     // Trigger automated RTO tracking via OrderReturnService
                     try {

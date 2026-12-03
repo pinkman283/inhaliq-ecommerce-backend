@@ -8,11 +8,14 @@ use App\Models\Product;
 use App\Models\StoreCreditAccount;
 use App\Models\StoreCreditTransaction;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class OrderCancellationCreditRefundTest extends TestCase
 {
+    use DatabaseTransactions;
+
     public function test_cancelling_order_restores_store_credit_to_customer_wallet(): void
     {
         $customer = User::factory()->create([

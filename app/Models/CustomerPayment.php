@@ -5,12 +5,22 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use LogicException;
 
 class CustomerPayment extends Model
 {
     use HasFactory;
 
     protected $table = 'customer_payments';
+
+    protected static function booted(): void
+    {
+        static::deleting(function (CustomerPayment $payment) {
+            if (JournalEntry::where('reference_type', 'CustomerPayment')->where('reference_id', $payment->id)->exists()) {
+                throw new LogicException("Posted CustomerPayment {$payment->payment_number} cannot be deleted.");
+            }
+        });
+    }
 
     protected $fillable = [
         'payment_number',

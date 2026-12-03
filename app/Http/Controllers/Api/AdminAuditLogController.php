@@ -129,6 +129,7 @@ class AdminAuditLogController extends Controller
 
     /**
      * Purge selected audit logs (Super Admin only).
+     * Financial, GL, period close, stocktake, P2P, and reconciliation audit logs are immutable and protected from purging.
      */
     public function bulkDestroy(Request $request): JsonResponse
     {
@@ -138,6 +139,58 @@ class AdminAuditLogController extends Controller
             'ids' => 'required|array|min:1',
             'ids.*' => 'integer|exists:audit_logs,id',
         ]);
+
+        $protectedEntities = [
+            'JournalEntry',
+            'FiscalYear',
+            'AccountingPeriod',
+            'Stocktake',
+            'ReconciliationSession',
+            'BankReconciliation',
+            'BankAccount',
+            'Expense',
+            'SupplierInvoice',
+            'SupplierPayment',
+            'SupplierAdjustment',
+            'PurchaseReturn',
+            'GoodsReceipt',
+            'CourierSettlement',
+            'OrderReturn',
+            'RefundAdjustment',
+        ];
+        $protectedActionPrefixes = [
+            'accounting.',
+            'fiscal.',
+            'stocktake.',
+            'bank_reconciliation.',
+            'expense.',
+            'supplier_',
+            'purchase_return.',
+            'goods_receipt.',
+            'procurement.',
+            'inventory.manual_adjustment',
+            'inventory.adjusted',
+        ];
+
+        $logs = AuditLog::whereIn('id', $validated['ids'])->get(['id', 'entity_type', 'action']);
+        foreach ($logs as $log) {
+            if (in_array((string) $log->entity_type, $protectedEntities, true)) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'PROTECTED_FINANCIAL_AUDIT_LOG',
+                    'message' => "Immutable audit protection: financial/inventory record #{$log->id} ({$log->entity_type}) cannot be purged.",
+                ], 422);
+            }
+            foreach ($protectedActionPrefixes as $prefix) {
+                if (str_starts_with((string) $log->action, $prefix)) {
+                    return response()->json([
+                        'success' => false,
+                        'code' => 'PROTECTED_FINANCIAL_AUDIT_LOG',
+                        'message' => "Immutable audit protection: protected action '{$log->action}' (#{$log->id}) cannot be purged.",
+                    ], 422);
+                }
+            }
+        }
 
         $deletedCount = AuditLog::whereIn('id', $validated['ids'])->delete();
 

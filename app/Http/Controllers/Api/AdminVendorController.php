@@ -5,8 +5,11 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\Vendor;
+use App\Services\DocumentSequenceService;
+use App\Services\SupplierPaymentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class AdminVendorController extends Controller
@@ -74,12 +77,31 @@ class AdminVendorController extends Controller
         ]);
     }
 
+    public function statement(Request $request, int $id, SupplierPaymentService $paymentService): JsonResponse
+    {
+        $this->checkPermission($request, 'vendors.view', 'accounting.view', 'accounting.manage', 'supplier_invoices.view');
+
+        $vendor = Vendor::findOrFail($id);
+        $validated = $request->validate([
+            'date_from' => 'nullable|date',
+            'date_to' => 'nullable|date',
+        ]);
+
+        return response()->json(
+            $paymentService->buildVendorStatement(
+                $vendor,
+                $validated['date_from'] ?? null,
+                $validated['date_to'] ?? null
+            )
+        );
+    }
+
     public function store(Request $request): JsonResponse
     {
         $this->checkPermission($request, 'vendors.manage');
 
         $validated = $request->validate([
-            'vendor_code' => 'required|string|max:50|unique:vendors,vendor_code',
+            'vendor_code' => 'nullable|string|max:50|unique:vendors,vendor_code',
             'name' => 'required|string|max:255',
             'company_name' => 'required|string|max:255',
             'contact_person' => 'nullable|string|max:255',
@@ -92,6 +114,11 @@ class AdminVendorController extends Controller
             'notes' => 'nullable|string|max:5000',
             'status' => 'required|in:active,inactive',
         ]);
+
+        if (empty(trim((string) ($validated['vendor_code'] ?? '')))) {
+            $validated['vendor_code'] = DocumentSequenceService::nextVendorCode();
+        }
+        $validated['created_by_user_id'] = $request->user()?->id;
 
         $vendor = Vendor::create($validated);
 
@@ -155,21 +182,30 @@ class AdminVendorController extends Controller
     {
         $this->checkPermission($request, 'vendors.manage');
 
-        $vendor = Vendor::findOrFail($id);
-        $name = $vendor->company_name;
-        $vendor->delete();
+        return DB::transaction(function () use ($request, $id) {
+            $vendor = Vendor::where('id', $id)->lockForUpdate()->firstOrFail();
 
-        AuditLog::log(
-            $request->user(),
-            'vendor.deleted',
-            'Vendor',
-            $id,
-            "Deleted vendor profile '{$name}'.",
-            ['id' => $id, 'name' => $name],
-            null
-        );
+            if ($vendor->hasFinancialHistory()) {
+                return response()->json([
+                    'message' => "Vendor '{$vendor->company_name}' has existing purchase orders, receipts, payments, or expenses and cannot be deleted. Set status to 'inactive' instead.",
+                ], 422);
+            }
 
-        return response()->json(['message' => 'Vendor deleted successfully']);
+            $name = $vendor->company_name;
+            $vendor->delete();
+
+            AuditLog::log(
+                $request->user(),
+                'vendor.deleted',
+                'Vendor',
+                $id,
+                "Archived (soft-deleted) vendor profile '{$name}' with zero procurement/financial history.",
+                ['id' => $id, 'name' => $name],
+                null
+            );
+
+            return response()->json(['message' => 'Vendor archived successfully']);
+        });
     }
 
     public function bulkDestroy(Request $request): JsonResponse
@@ -181,23 +217,38 @@ class AdminVendorController extends Controller
             'ids.*' => 'integer|exists:vendors,id',
         ]);
 
-        $ids = $validated['ids'];
-        $count = count($ids);
+        return DB::transaction(function () use ($request, $validated) {
+            $ids = array_values(array_unique($validated['ids']));
+            sort($ids);
+            $vendors = Vendor::whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
 
-        Vendor::whereIn('id', $ids)->delete();
+            $blocked = $vendors->filter(fn (Vendor $v) => $v->hasFinancialHistory());
+            if ($blocked->isNotEmpty()) {
+                $names = $blocked->pluck('vendor_code')->implode(', ');
+                return response()->json([
+                    'message' => "Cannot delete vendor(s) with existing procurement or financial history ({$names}). Deactivate them instead.",
+                ], 422);
+            }
 
-        AuditLog::log(
-            $request->user(),
-            'vendor.bulk_deleted',
-            'Vendor',
-            null,
-            "Bulk deleted {$count} vendor profiles."
-        );
+            $count = 0;
+            foreach ($vendors as $vendor) {
+                $vendor->delete();
+                $count++;
+            }
 
-        return response()->json([
-            'message' => "Successfully deleted {$count} vendor(s).",
-            'deleted_count' => $count,
-        ]);
+            AuditLog::log(
+                $request->user(),
+                'vendor.bulk_deleted',
+                'Vendor',
+                null,
+                "Archived (soft-deleted) {$count} vendor profile(s) with zero procurement/financial history."
+            );
+
+            return response()->json([
+                'message' => "Successfully archived {$count} vendor(s).",
+                'deleted_count' => $count,
+            ]);
+        });
     }
 }
 

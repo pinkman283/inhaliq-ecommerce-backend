@@ -14,8 +14,14 @@ use App\Http\Controllers\Api\AdminColorController;
 use App\Http\Controllers\Api\AdminController;
 use App\Http\Controllers\Api\AdminCouponController;
 use App\Http\Controllers\Api\AdminCustomerController;
+use App\Http\Controllers\Api\AdminDocumentSearchController;
 use App\Http\Controllers\Api\AdminExpenseController;
 use App\Http\Controllers\Api\AdminFinanceController;
+use App\Http\Controllers\Api\AdminFiscalPeriodController;
+use App\Http\Controllers\Api\AdminPurchaseReturnController;
+use App\Http\Controllers\Api\AdminSupplierAdjustmentController;
+use App\Http\Controllers\Api\AdminSupplierInvoiceController;
+use App\Http\Controllers\Api\AdminSupplierPaymentController;
 use App\Http\Controllers\Api\AdminGoodsReceiptController;
 use App\Http\Controllers\Api\AdminIntegrationController;
 use App\Http\Controllers\Api\AdminInventoryController;
@@ -32,6 +38,7 @@ use App\Http\Controllers\Api\AdminProductController;
 use App\Http\Controllers\Api\AdminPromotionController;
 use App\Http\Controllers\Api\AdminHomepageSectionController;
 use App\Http\Controllers\Api\AdminPurchaseOrderController;
+use App\Http\Controllers\Api\AdminRefundAdjustmentController;
 use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AdminReturnController;
 use App\Http\Controllers\Api\AdminCourierSettlementController;
@@ -134,7 +141,9 @@ Route::get('/orders/track/{orderNumber}', [OrderController::class, 'track'])->mi
 Route::get('/shipping-zones', [OrderController::class, 'shippingZones']);
 Route::get('/payment-methods', [OrderController::class, 'paymentMethods']);
 Route::post('/webhooks/courier/{provider}', [\App\Http\Controllers\Api\CourierWebhookController::class, 'handle']);
-Route::get('/orders/{orderNumber}', [OrderController::class, 'show'])->middleware('sliding-throttle:order-checkout');
+Route::post('/orders/{orderNumber}/guest-access-request', [OrderController::class, 'requestGuestAccess'])->middleware('sliding-throttle:order-invoice');
+Route::get('/orders/{orderNumber}/invoice', [OrderController::class, 'invoice'])->middleware('sliding-throttle:order-invoice');
+Route::get('/orders/{orderNumber}', [OrderController::class, 'show'])->middleware('sliding-throttle:order-invoice');
 Route::post('/orders', [OrderController::class, 'store'])->middleware('sliding-throttle:order-checkout'); // Guest / Customer Checkout
 Route::post('/leads/capture', [LeadCaptureController::class, 'capture'])->middleware('sliding-throttle:leads-capture'); // Storefront Checkout Abandonment Capture
 Route::get('/theme-settings', [ThemeController::class, 'publicSettings']);
@@ -306,6 +315,7 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
 
     // Executive Overview & Analytics
     Route::get('/analytics', [AdminController::class, 'analytics']);
+    Route::get('/search/documents', [AdminDocumentSearchController::class, 'index'])->middleware('sliding-throttle:admin-search');
 
     // Operational Administrative In-App Notifications
     Route::prefix('notifications')->group(function () {
@@ -390,8 +400,18 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
     Route::post('/returns/{id}/receive', [AdminReturnController::class, 'receive']);
     Route::post('/returns/{id}/qc', [AdminReturnController::class, 'qc']);
     Route::post('/returns/{id}/refund', [AdminReturnController::class, 'refund'])->middleware('sliding-throttle:sensitive-admin-action');
+    Route::post('/returns/{id}/cancel', [AdminReturnController::class, 'cancel']);
     Route::delete('/returns/{id}', [AdminReturnController::class, 'destroy']);
     Route::post('/returns/bulk-delete', [AdminReturnController::class, 'bulkDestroy']);
+
+    // Internal Refund & Return Adjustments (ADJ-YYYY-NNNNNN)
+    Route::get('/adjustments', [AdminRefundAdjustmentController::class, 'index']);
+    Route::get('/adjustments/{id}', [AdminRefundAdjustmentController::class, 'show']);
+    Route::post('/adjustments', [AdminRefundAdjustmentController::class, 'store']);
+    Route::post('/adjustments/{id}/issue', [AdminRefundAdjustmentController::class, 'issue'])->middleware('sliding-throttle:sensitive-admin-action');
+    Route::post('/adjustments/{id}/reverse', [AdminRefundAdjustmentController::class, 'reverse'])->middleware('sliding-throttle:sensitive-admin-action');
+    Route::post('/adjustments/{id}/cancel', [AdminRefundAdjustmentController::class, 'cancel']);
+    Route::get('/orders/{id}/adjustment-eligibility', [AdminRefundAdjustmentController::class, 'eligibility']);
 
     // Commercial Sales History & Invoices
     Route::get('/sales', [AdminSalesController::class, 'index']);
@@ -468,12 +488,36 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
 
     // Inventory Costing, Valuation & Auditable Movement Ledger
     Route::get('/inventory-valuation', [AdminInventoryValuationController::class, 'index']);
-    Route::post('/inventory-valuation/adjust', [AdminInventoryValuationController::class, 'adjust']);
+    Route::post('/inventory-valuation/adjust', [AdminInventoryValuationController::class, 'adjust'])
+        ->middleware('throttle:sensitive-admin-action');
     Route::get('/inventory-ledger', [AdminInventoryMovementController::class, 'index']);
+
+    // Phase 6.3: Controlled Stocktake & Inventory-to-GL Diagnostic
+    Route::prefix('accounting/stocktakes')->group(function () {
+        Route::get('/', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'index']);
+        Route::get('/diagnostic', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'diagnostic']);
+        Route::post('/', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'store'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::get('/{id}', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'show']);
+        Route::post('/{id}/snapshot', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'captureSnapshot'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/{id}/refresh-snapshot', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'refreshSnapshot'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/{id}/counts', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'updateCounts']);
+        Route::post('/{id}/submit', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'submit']);
+        Route::post('/{id}/approve', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'approve'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/{id}/post', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'post'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/{id}/reverse', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'reverse'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/{id}/cancel', [\App\Http\Controllers\Api\AdminStocktakeController::class, 'cancel']);
+    });
 
     // Vendor Management & Procurement
     Route::get('/vendors', [AdminVendorController::class, 'index']);
     Route::get('/vendors/{id}', [AdminVendorController::class, 'show']);
+    Route::get('/vendors/{id}/statement', [AdminVendorController::class, 'statement']);
     Route::post('/vendors', [AdminVendorController::class, 'store']);
     Route::put('/vendors/{id}', [AdminVendorController::class, 'update']);
     Route::delete('/vendors/{id}', [AdminVendorController::class, 'destroy']);
@@ -488,14 +532,90 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
     Route::get('/purchase-orders', [AdminPurchaseOrderController::class, 'index']);
     Route::get('/purchase-orders/{id}', [AdminPurchaseOrderController::class, 'show']);
     Route::post('/purchase-orders', [AdminPurchaseOrderController::class, 'store']);
+    Route::put('/purchase-orders/{id}', [AdminPurchaseOrderController::class, 'update']);
     Route::post('/purchase-orders/{id}/submit', [AdminPurchaseOrderController::class, 'submit']);
-    Route::post('/purchase-orders/{id}/approve', [AdminPurchaseOrderController::class, 'approve']);
-    Route::post('/purchase-orders/{id}/cancel', [AdminPurchaseOrderController::class, 'cancel']);
+    Route::post('/purchase-orders/{id}/approve', [AdminPurchaseOrderController::class, 'approve'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-orders/{id}/short-close', [AdminPurchaseOrderController::class, 'shortClose'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-orders/{id}/cancel', [AdminPurchaseOrderController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
 
     // Goods Receipts (GRN) & Physical Receiving
     Route::get('/goods-receipts', [AdminGoodsReceiptController::class, 'index']);
     Route::get('/goods-receipts/{id}', [AdminGoodsReceiptController::class, 'show']);
-    Route::post('/goods-receipts', [AdminGoodsReceiptController::class, 'store']);
+    Route::post('/goods-receipts', [AdminGoodsReceiptController::class, 'store'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/goods-receipts/{id}/reverse', [AdminGoodsReceiptController::class, 'reverse'])
+        ->middleware('throttle:sensitive-admin-action');
+
+    // Supplier Invoices / Vendor Bills (BILL) & 3-Way Matching
+    Route::get('/supplier-invoices', [AdminSupplierInvoiceController::class, 'index']);
+    Route::get('/supplier-invoices/eligible-grns', [AdminSupplierInvoiceController::class, 'eligibleGrns']);
+    Route::get('/supplier-invoices/{id}', [AdminSupplierInvoiceController::class, 'show']);
+    Route::post('/supplier-invoices', [AdminSupplierInvoiceController::class, 'store']);
+    Route::put('/supplier-invoices/{id}', [AdminSupplierInvoiceController::class, 'update']);
+    Route::post('/supplier-invoices/{id}/approve-variance', [AdminSupplierInvoiceController::class, 'approveVariance'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-invoices/{id}/post', [AdminSupplierInvoiceController::class, 'post'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-invoices/{id}/cancel', [AdminSupplierInvoiceController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-invoices/{id}/reverse', [AdminSupplierInvoiceController::class, 'reverse'])
+        ->middleware('throttle:sensitive-admin-action');
+
+    // Supplier Payments, Advances & Bill Allocations (SPAY / SADV / SPALLOC)
+    Route::get('/supplier-payments', [AdminSupplierPaymentController::class, 'index']);
+    Route::get('/supplier-payments/eligible-bills', [AdminSupplierPaymentController::class, 'eligibleBills']);
+    Route::get('/supplier-payments/{id}', [AdminSupplierPaymentController::class, 'show']);
+    Route::post('/supplier-payments', [AdminSupplierPaymentController::class, 'store'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::put('/supplier-payments/{id}', [AdminSupplierPaymentController::class, 'update']);
+    Route::post('/supplier-payments/{id}/submit', [AdminSupplierPaymentController::class, 'submitForApproval']);
+    Route::post('/supplier-payments/{id}/approve', [AdminSupplierPaymentController::class, 'approve'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-payments/{id}/post', [AdminSupplierPaymentController::class, 'post'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-payments/{id}/apply-advance', [AdminSupplierPaymentController::class, 'applyAdvance'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-payments/{id}/cancel', [AdminSupplierPaymentController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-payments/{id}/reverse', [AdminSupplierPaymentController::class, 'reverse'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::delete('/supplier-payments/{id}/allocations/{allocationId}', [AdminSupplierPaymentController::class, 'detachDraftAllocation']);
+    Route::post('/supplier-payment-allocations/{allocationId}/reverse', [AdminSupplierPaymentController::class, 'unallocate'])
+        ->middleware('throttle:sensitive-admin-action');
+
+    // Purchase Returns (PRET)
+    Route::get('/purchase-returns', [AdminPurchaseReturnController::class, 'index']);
+    Route::get('/purchase-returns/eligible-items', [AdminPurchaseReturnController::class, 'eligibleItems']);
+    Route::get('/purchase-returns/{id}', [AdminPurchaseReturnController::class, 'show']);
+    Route::post('/purchase-returns', [AdminPurchaseReturnController::class, 'store'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-returns/{id}/approve', [AdminPurchaseReturnController::class, 'approve'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-returns/{id}/dispatch', [AdminPurchaseReturnController::class, 'dispatchReturn'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-returns/{id}/cancel', [AdminPurchaseReturnController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/purchase-returns/{id}/reverse', [AdminPurchaseReturnController::class, 'reverse'])
+        ->middleware('throttle:sensitive-admin-action');
+
+    // Supplier Adjustments & Unused Advance Refunds (SADJ)
+    Route::get('/supplier-adjustments', [AdminSupplierAdjustmentController::class, 'index']);
+    Route::get('/supplier-adjustments/eligible-sources', [AdminSupplierAdjustmentController::class, 'eligibleSources']);
+    Route::get('/supplier-adjustments/{id}', [AdminSupplierAdjustmentController::class, 'show']);
+    Route::post('/supplier-adjustments', [AdminSupplierAdjustmentController::class, 'store'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-adjustments/{id}/submit', [AdminSupplierAdjustmentController::class, 'submitForApproval']);
+    Route::post('/supplier-adjustments/{id}/approve', [AdminSupplierAdjustmentController::class, 'approve'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-adjustments/{id}/post', [AdminSupplierAdjustmentController::class, 'post'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-adjustments/{id}/cancel', [AdminSupplierAdjustmentController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
+    Route::post('/supplier-adjustments/{id}/reverse', [AdminSupplierAdjustmentController::class, 'reverse'])
+        ->middleware('throttle:sensitive-admin-action');
 
     // POS (Point of Sale) & Register Sessions
     Route::get('/pos/registers', [AdminPosRegisterController::class, 'index']);
@@ -509,12 +629,16 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
 
     // Operating Expenses & Categories
     Route::get('/expenses', [AdminExpenseController::class, 'index']);
-    Route::post('/expenses', [AdminExpenseController::class, 'store']);
+    Route::post('/expenses', [AdminExpenseController::class, 'store'])
+        ->middleware('throttle:sensitive-admin-action');
     Route::put('/expenses/{id}', [AdminExpenseController::class, 'update']);
+    Route::post('/expenses/{id}/cancel', [AdminExpenseController::class, 'cancel'])
+        ->middleware('throttle:sensitive-admin-action');
     Route::delete('/expenses/{id}', [AdminExpenseController::class, 'destroy']);
     Route::post('/expenses/bulk-delete', [AdminExpenseController::class, 'bulkDestroy']);
     Route::get('/expense-categories', [AdminExpenseController::class, 'categories']);
     Route::post('/expense-categories', [AdminExpenseController::class, 'storeCategory']);
+    Route::put('/expense-categories/{id}', [AdminExpenseController::class, 'updateCategory']);
 
     // Financial Engine, P&L, Profitability & Drill-Downs
     Route::get('/finance/summary', [AdminFinanceController::class, 'summary']);
@@ -532,22 +656,79 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
         Route::post('/accounts', [AdminAccountingController::class, 'storeAccount']);
         Route::get('/ledger', [AdminAccountingController::class, 'ledger']);
         Route::post('/ledger/journal-entry', [AdminAccountingController::class, 'createJournalEntry']);
+        Route::post('/ledger/{id}/reverse', [AdminAccountingController::class, 'reverseJournalEntry'])
+            ->middleware('throttle:sensitive-admin-action');
+
+        // Fiscal Periods, Close/Reopen & Year-End Closing
+        Route::get('/periods', [AdminFiscalPeriodController::class, 'index']);
+        Route::post('/fiscal-years', [AdminFiscalPeriodController::class, 'storeFiscalYear']);
+        Route::post('/periods/{id}/soft-lock', [AdminFiscalPeriodController::class, 'softLockPeriod'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/periods/{id}/close', [AdminFiscalPeriodController::class, 'closePeriod'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/periods/{id}/reopen', [AdminFiscalPeriodController::class, 'reopenPeriod'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/fiscal-years/{id}/year-end-close', [AdminFiscalPeriodController::class, 'closeFiscalYear'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/fiscal-years/{id}/reopen', [AdminFiscalPeriodController::class, 'reopenFiscalYear'])
+            ->middleware('throttle:sensitive-admin-action');
         Route::get('/receivables', [AdminAccountingController::class, 'receivables']);
         Route::post('/receivables/payment', [AdminAccountingController::class, 'recordCustomerPayment']);
         Route::get('/payables', [AdminAccountingController::class, 'payables']);
-        Route::post('/payables/payment', [AdminAccountingController::class, 'recordSupplierPayment']);
+        Route::get('/p2p-workbench', [AdminAccountingController::class, 'p2pWorkbench']);
+        Route::post('/payables/payment', [AdminAccountingController::class, 'recordSupplierPayment'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/payables/advances/{id}/apply', [AdminSupplierPaymentController::class, 'applyAdvance'])
+            ->middleware('throttle:sensitive-admin-action');
+        Route::post('/payables/payments/{id}/reverse', [AdminSupplierPaymentController::class, 'reverse'])
+            ->middleware('throttle:sensitive-admin-action');
         Route::get('/banking', [AdminAccountingController::class, 'banking']);
         Route::post('/banking/transfer', [AdminAccountingController::class, 'transfer']);
         Route::get('/reports', [AdminAccountingController::class, 'reports']);
+        Route::get('/reports/account-ledger', [AdminAccountingController::class, 'accountLedger']);
+        Route::get('/reports/inventory-profitability', [AdminAccountingController::class, 'inventoryProfitability']);
+        Route::get('/reports/expenses', [AdminAccountingController::class, 'expenseAnalytics']);
+        Route::get('/reports/suppliers', [AdminAccountingController::class, 'supplierAnalytics']);
+        Route::get('/reports/executive', [AdminAccountingController::class, 'executiveDashboard']);
         Route::get('/export', [AdminAccountingController::class, 'export']);
+
+        // Phase 8: Operational Controls, Approvals & Exception Monitor
+        Route::prefix('controls')->group(function () {
+            Route::get('/approvals', [\App\Http\Controllers\Api\AdminErpControlController::class, 'pendingApprovals']);
+            Route::get('/sod-conflicts', [\App\Http\Controllers\Api\AdminErpControlController::class, 'sodConflicts']);
+            Route::get('/audit-feed', [\App\Http\Controllers\Api\AdminErpControlController::class, 'auditFeed']);
+            Route::get('/exceptions', [\App\Http\Controllers\Api\AdminErpControlController::class, 'exceptions']);
+            Route::post('/exceptions/scan', [\App\Http\Controllers\Api\AdminErpControlController::class, 'exceptions']);
+            Route::post('/manual-je/{id}/approve', [\App\Http\Controllers\Api\AdminErpControlController::class, 'approveManualJe'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/manual-je/{id}/reject', [\App\Http\Controllers\Api\AdminErpControlController::class, 'rejectManualJe'])
+                ->middleware('throttle:sensitive-admin-action');
+        });
 
         // Multi-Channel Reconciliation Center
         Route::prefix('reconciliation')->group(function () {
             Route::get('/status', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'status']);
             Route::get('/sessions', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'sessions']);
-            Route::post('/courier-settlement', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'courierSettlement']);
-            Route::post('/bank-session', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankSession']);
+            Route::get('/sessions/{id}', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'showSession']);
+            Route::post('/courier-settlement', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'courierSettlement'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/bank-session', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankSession'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/sessions/{id}/import', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'importStatement'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/sessions/{id}/import-csv', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'importCsv'])
+                ->middleware('throttle:sensitive-admin-action');
             Route::post('/bank-match', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankMatch']);
+            Route::post('/bank-unmatch', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'bankUnmatch']);
+            Route::post('/items/{itemId}/dispute', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'disputeItem']);
+            Route::post('/items/{itemId}/adjust', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'adjustItem'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/items/{itemId}/reverse-adjustment', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'reverseAdjustment'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/sessions/{id}/complete', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'completeSession'])
+                ->middleware('throttle:sensitive-admin-action');
+            Route::post('/sessions/{id}/reopen', [\App\Http\Controllers\Api\AdminReconciliationController::class, 'reopenSession'])
+                ->middleware('throttle:sensitive-admin-action');
         });
 
         // Courier Settlement Statements & Variance Reconciliation

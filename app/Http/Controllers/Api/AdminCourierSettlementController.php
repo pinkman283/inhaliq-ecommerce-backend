@@ -7,8 +7,12 @@ use App\Models\AuditLog;
 use App\Models\BankAccount;
 use App\Models\CourierSettlement;
 use App\Models\CourierSettlementItem;
+use App\Models\Order;
+use App\Models\OrderPayment;
 use App\Models\Shipment;
 use App\Services\AccountingService;
+use App\Services\DocumentSequenceService;
+use App\Services\IdempotencyService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +26,8 @@ class AdminCourierSettlementController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
+
         $query = CourierSettlement::with([
             'bankAccount:id,account_name,bank_name,account_number',
             'reconciledByUser:id,name,email',
@@ -80,8 +86,10 @@ class AdminCourierSettlementController extends Controller
     /**
      * Show settlement details with line items and shipment matching.
      */
-    public function show(int $id): JsonResponse
+    public function show(Request $request, int $id): JsonResponse
     {
+        $this->checkPermission($request, 'accounting.view', 'accounting.manage');
+
         $settlement = CourierSettlement::with([
             'bankAccount',
             'journalEntry.lines.account',
@@ -101,6 +109,8 @@ class AdminCourierSettlementController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $this->checkPermission($request, 'accounting.manage');
+
         $validator = Validator::make($request->all(), [
             'provider' => 'required|string|in:steadfast,pathao,redx,paperfly,sundarban,custom',
             'settlement_date' => 'required|date',
@@ -125,143 +135,170 @@ class AdminCourierSettlementController extends Controller
             ], 422);
         }
 
-        $settlement = DB::transaction(function () use ($request) {
-            $provider = $request->provider;
-            $settlementDate = Carbon::parse($request->settlement_date);
+        $validated = $validator->validated();
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('csetcreate:' . trim((string) $rawIdemKey)) : null;
 
-            $settlementNumber = $request->settlement_number;
-            if (empty($settlementNumber)) {
-                $prefix = 'SET-' . strtoupper(substr($provider, 0, 3)) . '-' . $settlementDate->format('Ymd');
-                $countToday = CourierSettlement::where('settlement_number', 'LIKE', "{$prefix}-%")->count();
-                $settlementNumber = sprintf('%s-%03d', $prefix, $countToday + 1);
-            }
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            $validated,
+            function () use ($request) {
+                try {
+                    $settlement = DB::transaction(function () use ($request) {
+                        $provider = $request->provider;
+                        $settlementDate = Carbon::parse($request->settlement_date);
 
-            $totalCod = 0.00;
-            $totalDeliveryFees = 0.00;
-            $totalRtoFees = 0.00;
-            $totalOtherFees = 0.00;
-            $totalActualPayout = 0.00;
+                        $settlementNumber = trim((string) ($request->settlement_number ?? ''));
+                        if ($settlementNumber === '') {
+                            $settlementNumber = DocumentSequenceService::nextSettlementNumber($provider, $settlementDate);
+                        } elseif (CourierSettlement::where('settlement_number', $settlementNumber)->exists()) {
+                            throw new \InvalidArgumentException("Settlement number '{$settlementNumber}' already exists.");
+                        }
 
-            $itemsToCreate = [];
+                        $totalCod = 0.00;
+                        $totalDeliveryFees = 0.00;
+                        $totalRtoFees = 0.00;
+                        $totalOtherFees = 0.00;
 
-            foreach ($request->items as $row) {
-                $cid = trim($row['consignment_id'] ?? '');
-                $track = trim($row['tracking_code'] ?? '');
+                        $itemsToCreate = [];
+                        $seenShipmentIds = [];
 
-                $cod = (float) ($row['cod_collected'] ?? 0.00);
-                $delFee = (float) ($row['delivery_fee'] ?? 0.00);
-                $rtoFee = (float) ($row['rto_fee'] ?? 0.00);
-                $codFee = (float) ($row['cod_fee'] ?? 0.00);
-                $otherFee = (float) ($row['other_fee'] ?? 0.00);
-                $net = round($cod - ($delFee + $rtoFee + $codFee + $otherFee), 2);
+                        foreach ($request->items as $row) {
+                            $cid = trim($row['consignment_id'] ?? '');
+                            $track = trim($row['tracking_code'] ?? '');
 
-                $totalCod += $cod;
-                $totalDeliveryFees += ($delFee + $codFee);
-                $totalRtoFees += $rtoFee;
-                $totalOtherFees += $otherFee;
+                            $cod = (float) ($row['cod_collected'] ?? 0.00);
+                            $delFee = (float) ($row['delivery_fee'] ?? 0.00);
+                            $rtoFee = (float) ($row['rto_fee'] ?? 0.00);
+                            $codFee = (float) ($row['cod_fee'] ?? 0.00);
+                            $otherFee = (float) ($row['other_fee'] ?? 0.00);
+                            $net = round($cod - ($delFee + $rtoFee + $codFee + $otherFee), 2);
 
-                // Match shipment
-                $shipment = null;
-                if (!empty($cid)) {
-                    $shipment = Shipment::where('provider', $provider)->where('consignment_id', $cid)->first();
+                            $totalCod += $cod;
+                            $totalDeliveryFees += ($delFee + $codFee);
+                            $totalRtoFees += $rtoFee;
+                            $totalOtherFees += $otherFee;
+
+                            // Match & lock shipment to guard eligibility
+                            $shipment = null;
+                            if (!empty($cid)) {
+                                $shipment = Shipment::where('provider', $provider)->where('consignment_id', $cid)->lockForUpdate()->first();
+                            }
+                            if (!$shipment && !empty($track)) {
+                                $shipment = Shipment::where('provider', $provider)->where('tracking_code', $track)->lockForUpdate()->first();
+                            }
+
+                            if ($shipment) {
+                                if (isset($seenShipmentIds[$shipment->id])) {
+                                    throw new \InvalidArgumentException("Duplicate shipment ({$shipment->consignment_id}) in settlement batch.");
+                                }
+                                $seenShipmentIds[$shipment->id] = true;
+
+                                if ($shipment->settlement_status === 'settled') {
+                                    throw new \InvalidArgumentException("Shipment #{$shipment->consignment_id} is already settled and cannot be included in another settlement.");
+                                }
+
+                                if ($shipment->status === 'cancelled') {
+                                    throw new \InvalidArgumentException("Cancelled shipment #{$shipment->consignment_id} is not eligible for courier settlement.");
+                                }
+                            }
+
+                            $status = 'matched';
+                            if (!$shipment) {
+                                $status = 'unmatched';
+                            } elseif (abs((float) $shipment->cod_amount - $cod) > 1.00) {
+                                $status = 'variance';
+                            }
+
+                            $itemsToCreate[] = [
+                                'shipment' => $shipment,
+                                'consignment_id' => $cid ?: $shipment?->consignment_id,
+                                'tracking_code' => $track ?: $shipment?->tracking_code,
+                                'order_id' => $shipment?->order_id,
+                                'cod_collected' => $cod,
+                                'delivery_fee' => $delFee,
+                                'rto_fee' => $rtoFee,
+                                'cod_fee' => $codFee,
+                                'other_fee' => $otherFee,
+                                'net_payout' => $net,
+                                'status' => $status,
+                                'notes' => $row['notes'] ?? null,
+                            ];
+                        }
+
+                        $expectedPayout = round($totalCod - ($totalDeliveryFees + $totalRtoFees + $totalOtherFees), 2);
+                        $actualPayout = $request->filled('actual_payout') ? round((float) $request->actual_payout, 2) : $expectedPayout;
+                        $variance = round($expectedPayout - $actualPayout, 2);
+
+                        $settlement = CourierSettlement::create([
+                            'settlement_number' => $settlementNumber,
+                            'provider' => $provider,
+                            'settlement_date' => $settlementDate->toDateString(),
+                            'total_cod_collected' => round($totalCod, 2),
+                            'delivery_fees' => round($totalDeliveryFees, 2),
+                            'return_fees' => round($totalRtoFees, 2),
+                            'other_deductions' => round($totalOtherFees, 2),
+                            'expected_payout' => $expectedPayout,
+                            'actual_payout' => $actualPayout,
+                            'variance' => $variance,
+                            'bank_account_id' => $request->bank_account_id,
+                            'status' => abs($variance) > 0.01 ? 'disputed' : 'pending',
+                            'notes' => $request->notes,
+                        ]);
+
+                        foreach ($itemsToCreate as $itemData) {
+                            $shipment = $itemData['shipment'];
+                            unset($itemData['shipment']);
+                            $itemData['courier_settlement_id'] = $settlement->id;
+                            $itemData['shipment_id'] = $shipment?->id;
+
+                            $createdItem = CourierSettlementItem::create($itemData);
+
+                            if ($shipment) {
+                                $shipment->update([
+                                    'courier_settlement_id' => $settlement->id,
+                                    'collected_amount' => $createdItem->cod_collected,
+                                ]);
+                            }
+                        }
+
+                        return $settlement;
+                    });
+
+                    AuditLog::log(
+                        $request->user(),
+                        'courier.settlement_created',
+                        'CourierSettlement',
+                        $settlement->id,
+                        "Created courier settlement batch #{$settlement->settlement_number} ({$settlement->provider}) with expected payout ৳{$settlement->expected_payout}",
+                        null,
+                        $settlement->toArray()
+                    );
+
+                    return response()->json([
+                        'status' => 'success',
+                        'message' => "Courier settlement batch #{$settlement->settlement_number} created successfully.",
+                        'data' => $settlement->load('items'),
+                    ], 201);
+                } catch (\InvalidArgumentException $e) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => $e->getMessage(),
+                    ], 422);
                 }
-                if (!$shipment && !empty($track)) {
-                    $shipment = Shipment::where('provider', $provider)->where('tracking_code', $track)->first();
-                }
-
-                $status = 'matched';
-                if (!$shipment) {
-                    $status = 'unmatched';
-                } elseif (abs((float)$shipment->cod_amount - $cod) > 1.00) {
-                    $status = 'variance';
-                }
-
-                $itemsToCreate[] = [
-                    'shipment' => $shipment,
-                    'consignment_id' => $cid ?: $shipment?->consignment_id,
-                    'tracking_code' => $track ?: $shipment?->tracking_code,
-                    'order_id' => $shipment?->order_id,
-                    'cod_collected' => $cod,
-                    'delivery_fee' => $delFee,
-                    'rto_fee' => $rtoFee,
-                    'cod_fee' => $codFee,
-                    'other_fee' => $otherFee,
-                    'net_payout' => $net,
-                    'status' => $status,
-                    'notes' => $row['notes'] ?? null,
-                ];
-            }
-
-            $expectedPayout = round($totalCod - ($totalDeliveryFees + $totalRtoFees + $totalOtherFees), 2);
-            $actualPayout = $request->filled('actual_payout') ? (float) $request->actual_payout : $expectedPayout;
-            $variance = round($expectedPayout - $actualPayout, 2);
-
-            $settlement = CourierSettlement::create([
-                'settlement_number' => $settlementNumber,
-                'provider' => $provider,
-                'settlement_date' => $settlementDate->toDateString(),
-                'total_cod_collected' => $totalCod,
-                'delivery_fees' => $totalDeliveryFees,
-                'return_fees' => $totalRtoFees,
-                'other_deductions' => $totalOtherFees,
-                'expected_payout' => $expectedPayout,
-                'actual_payout' => $actualPayout,
-                'variance' => $variance,
-                'bank_account_id' => $request->bank_account_id,
-                'status' => abs($variance) > 0.01 ? 'disputed' : 'pending',
-                'notes' => $request->notes,
-            ]);
-
-            foreach ($itemsToCreate as $itemData) {
-                $shipment = $itemData['shipment'];
-                unset($itemData['shipment']);
-                $itemData['courier_settlement_id'] = $settlement->id;
-                $itemData['shipment_id'] = $shipment?->id;
-
-                $createdItem = CourierSettlementItem::create($itemData);
-
-                if ($shipment) {
-                    $shipment->update([
-                        'courier_settlement_id' => $settlement->id,
-                        'collected_amount' => $createdItem->cod_collected,
-                        'remitted_amount' => $createdItem->net_payout,
-                    ]);
-                }
-            }
-
-            return $settlement;
-        });
-
-        AuditLog::log(
-            $request->user()?->id,
-            'courier.settlement_created',
-            'CourierSettlement',
-            $settlement->id,
-            "Created courier settlement batch #{$settlement->settlement_number} ({$settlement->provider}) with expected payout ৳{$settlement->expected_payout}",
-            null,
-            $settlement->toArray()
+            },
+            $request->user()?->id
         );
-
-        return response()->json([
-            'status' => 'success',
-            'message' => "Courier settlement batch #{$settlement->settlement_number} created successfully.",
-            'data' => $settlement->load('items'),
-        ], 201);
     }
 
     /**
-     * Reconcile & finalize settlement with bank account and post journal entry.
+     * Reconcile & finalize settlement with bank account and post journal entry under pessimistic locks.
      */
     public function reconcile(Request $request, int $id): JsonResponse
     {
-        $settlement = CourierSettlement::with('items.shipment')->findOrFail($id);
+        $this->checkPermission($request, 'accounting.manage');
 
-        if ($settlement->status === 'reconciled') {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'This settlement statement is already reconciled.',
-            ], 422);
-        }
+        CourierSettlement::findOrFail($id);
 
         $validator = Validator::make($request->all(), [
             'bank_account_id' => 'required|exists:bank_accounts,id',
@@ -276,63 +313,122 @@ class AdminCourierSettlementController extends Controller
             ], 422);
         }
 
-        $bankAccountId = (int) $request->bank_account_id;
-        $actualPayout = $request->filled('actual_payout') 
-            ? (float) $request->actual_payout 
-            : (float) $settlement->actual_payout;
+        $validated = $validator->validated();
+        $rawIdemKey = $request->header('X-Idempotency-Key') ?: $request->input('idempotency_key');
+        $scopedIdemKey = !empty($rawIdemKey) ? ('csetrec:' . $id . ':' . trim((string) $rawIdemKey)) : null;
 
-        $variance = round((float) $settlement->expected_payout - $actualPayout, 2);
+        return IdempotencyService::run(
+            $scopedIdemKey,
+            array_merge($validated, ['settlement_id' => $id]),
+            function () use ($request, $id, $validated) {
+                try {
+                    $result = DB::transaction(function () use ($id, $validated, $request) {
+                        $settlement = CourierSettlement::where('id', $id)->lockForUpdate()->with('items')->firstOrFail();
 
-        DB::transaction(function () use ($settlement, $bankAccountId, $actualPayout, $variance, $request) {
-            $settlement->update([
-                'bank_account_id' => $bankAccountId,
-                'actual_payout' => $actualPayout,
-                'variance' => $variance,
-                'status' => 'reconciled',
-                'reconciled_by_user_id' => $request->user()?->id,
-                'reconciled_at' => now(),
-                'notes' => $request->notes ? ($settlement->notes ? $settlement->notes . "\n" . $request->notes : $request->notes) : $settlement->notes,
-            ]);
+                        if ($settlement->status === 'reconciled') {
+                            throw new \InvalidArgumentException('This settlement statement is already reconciled.');
+                        }
 
-            // Post double entry journal
-            $journalEntry = AccountingService::postCourierSettlementBatch($settlement, $bankAccountId);
+                        $bankAccountId = (int) $validated['bank_account_id'];
+                        $actualPayout = isset($validated['actual_payout'])
+                            ? round((float) $validated['actual_payout'], 2)
+                            : round((float) $settlement->actual_payout, 2);
 
-            if ($journalEntry) {
-                $settlement->update(['journal_entry_id' => $journalEntry->id]);
-            }
+                        $variance = round((float) $settlement->expected_payout - $actualPayout, 2);
 
-            // Mark matched shipments as settled
-            foreach ($settlement->items as $item) {
-                if ($item->shipment) {
-                    $item->shipment->update([
-                        'settlement_status' => 'settled',
-                        'remitted_amount' => $item->net_payout,
-                    ]);
+                        // Lock all matched shipments and confirm none were already settled by another batch
+                        $shipmentIds = $settlement->items->pluck('shipment_id')->filter()->unique()->values()->all();
+                        $lockedShipments = !empty($shipmentIds)
+                            ? Shipment::whereIn('id', $shipmentIds)->lockForUpdate()->get()->keyBy('id')
+                            : collect();
 
-                    if ($item->order) {
-                        $item->order->update([
-                            'amount_remitted_merchant' => round((float) ($item->order->amount_remitted_merchant ?? 0) + $item->net_payout, 2),
+                        foreach ($lockedShipments as $sh) {
+                            if ($sh->settlement_status === 'settled') {
+                                throw new \InvalidArgumentException("Shipment #{$sh->consignment_id} was already settled in another batch.");
+                            }
+                        }
+
+                        $settlement->update([
+                            'bank_account_id' => $bankAccountId,
+                            'actual_payout' => $actualPayout,
+                            'variance' => $variance,
+                            'status' => 'reconciled',
+                            'reconciled_by_user_id' => $request->user()?->id,
+                            'reconciled_at' => now(),
+                            'notes' => !empty($validated['notes'])
+                                ? ($settlement->notes ? $settlement->notes . "\n" . $validated['notes'] : $validated['notes'])
+                                : $settlement->notes,
                         ]);
-                    }
+
+                        // Post double-entry journal clearing 1120 & expensing 6040
+                        $journalEntry = AccountingService::postCourierSettlementBatch($settlement, $bankAccountId);
+
+                        if ($journalEntry) {
+                            $settlement->update(['journal_entry_id' => $journalEntry->id]);
+                        }
+
+                        // Mark matched shipments settled & reconcile order remittance metrics
+                        foreach ($settlement->items as $item) {
+                            if ($item->shipment_id && $lockedShipments->has($item->shipment_id)) {
+                                $sh = $lockedShipments->get($item->shipment_id);
+                                $sh->update([
+                                    'courier_settlement_id' => $settlement->id,
+                                    'settlement_status' => 'settled',
+                                    'collected_amount' => $item->cod_collected,
+                                    'remitted_amount' => $item->net_payout,
+                                ]);
+
+                                if ($item->order_id) {
+                                    $order = Order::where('id', $item->order_id)->lockForUpdate()->first();
+                                    if ($order) {
+                                        \App\Services\CourierSettlementService::syncSettledOrderPayment(
+                                            $order,
+                                            $sh,
+                                            (float) $item->cod_collected,
+                                            (float) $item->net_payout,
+                                            (string) $settlement->provider,
+                                            (string) $settlement->settlement_number,
+                                            $request->user()?->id
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        return [
+                            'settlement' => $settlement->fresh(['bankAccount', 'journalEntry.lines.account', 'reconciledByUser']),
+                            'actual_payout' => $actualPayout,
+                            'variance' => $variance,
+                        ];
+                    });
+
+                    /** @var CourierSettlement $reconciled */
+                    $reconciled = $result['settlement'];
+
+                    AuditLog::log(
+                        $request->user(),
+                        'courier.settlement_reconciled',
+                        'CourierSettlement',
+                        $reconciled->id,
+                        "Reconciled courier settlement #{$reconciled->settlement_number} to Bank Account ID {$reconciled->bank_account_id}",
+                        null,
+                        ['actual_payout' => $result['actual_payout'], 'variance' => $result['variance']]
+                    );
+
+                    return response()->json([
+                        'status' => 'success',
+                        'message' => "Settlement #{$reconciled->settlement_number} reconciled and journal entry posted.",
+                        'data' => $reconciled,
+                    ]);
+                } catch (\InvalidArgumentException $e) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => $e->getMessage(),
+                    ], 422);
                 }
-            }
-        });
-
-        AuditLog::log(
-            $request->user()?->id,
-            'courier.settlement_reconciled',
-            'CourierSettlement',
-            $settlement->id,
-            "Reconciled courier settlement #{$settlement->settlement_number} to Bank Account ID {$bankAccountId}",
-            null,
-            ['actual_payout' => $actualPayout, 'variance' => $variance]
+            },
+            $request->user()?->id
         );
-
-        return response()->json([
-            'status' => 'success',
-            'message' => "Settlement #{$settlement->settlement_number} reconciled and journal entry posted.",
-            'data' => $settlement->fresh(['bankAccount', 'journalEntry.lines.account', 'reconciledByUser']),
-        ]);
     }
 
     /**
@@ -340,6 +436,8 @@ class AdminCourierSettlementController extends Controller
      */
     public function importCsv(Request $request): JsonResponse
     {
+        $this->checkPermission($request, 'accounting.manage');
+
         $request->validate([
             'provider' => 'required|string|in:steadfast,pathao,redx,custom',
             'file' => 'required|file|mimes:csv,txt|max:5120',

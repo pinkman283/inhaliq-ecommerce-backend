@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Category;
 use App\Models\ChartOfAccount;
 use App\Models\Order;
 use App\Models\OrderItem;
@@ -10,16 +11,24 @@ use App\Models\Product;
 use App\Models\Shipment;
 use App\Services\AccountingService;
 use App\Services\OrderReturnService;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class OrderReturnAccountingTest extends TestCase
 {
+    use DatabaseTransactions;
+
     public function test_zero_refund_rto_posts_balanced_journal_entry(): void
     {
         // 1. Ensure required accounts exist in test DB
         ChartOfAccount::firstOrCreate(['account_code' => '1100'], ['account_name' => 'Accounts Receivable', 'account_type' => 'asset']);
         ChartOfAccount::firstOrCreate(['account_code' => '4095'], ['account_name' => 'Sales Returns & Allowances', 'account_type' => 'equity']);
         ChartOfAccount::firstOrCreate(['account_code' => '4030'], ['account_name' => 'Shipping Income / Expense', 'account_type' => 'expense']);
+
+        $category = Category::firstOrCreate(
+            ['slug' => 'rto-test-cat'],
+            ['name' => 'RTO Test Cat', 'is_active' => true]
+        );
 
         // 2. Create sample product & order
         $product = Product::create([
@@ -29,7 +38,7 @@ class OrderReturnAccountingTest extends TestCase
             'price' => 1000.00,
             'stock_quantity' => 10,
             'description' => 'Test product',
-            'category_id' => 1,
+            'category_id' => $category->id,
         ]);
 
         $order = Order::create([
