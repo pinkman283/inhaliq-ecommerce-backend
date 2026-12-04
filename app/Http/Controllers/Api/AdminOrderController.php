@@ -141,8 +141,31 @@ class AdminOrderController extends Controller
             $query->where('payment_method', $request->input('payment_method'));
         }
 
-        if ($request->filled('carrier')) {
-            $query->where('carrier', 'like', "%" . $request->input('carrier') . "%");
+        if ($request->filled('carrier') && $request->input('carrier') !== 'all') {
+            $carrierFilter = trim((string) $request->input('carrier'));
+            if (strtolower($carrierFilter) === 'none') {
+                $query->where(function ($q) {
+                    $q->whereNull('carrier')->orWhere('carrier', '');
+                })->whereDoesntHave('shipments');
+            } else {
+                $query->where(function ($q) use ($carrierFilter) {
+                    $q->where('carrier', 'like', "%{$carrierFilter}%")
+                      ->orWhereHas('shipments', function ($sq) use ($carrierFilter) {
+                          $sq->where('provider', 'like', "%{$carrierFilter}%");
+                      });
+                });
+            }
+        }
+
+        if ($request->filled('device_type') && $request->input('device_type') !== 'all') {
+            $deviceType = strtolower(trim((string) $request->input('device_type')));
+            if ($deviceType === 'unknown') {
+                $query->where(function ($q) {
+                    $q->whereNull('device_type')->orWhere('device_type', '');
+                });
+            } else {
+                $query->where('device_type', $deviceType);
+            }
         }
 
         if ($request->filled('min_total')) {

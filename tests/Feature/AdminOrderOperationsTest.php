@@ -415,4 +415,38 @@ class AdminOrderOperationsTest extends TestCase
             'recent_orders',
         ]);
     }
+
+    public function test_admin_orders_index_filters_by_device_type_and_courier_or_shipment_provider(): void
+    {
+        Sanctum::actingAs($this->admin, ['admin:access']);
+
+        $mobileOrder = $this->createTestOrder([
+            'order_number' => 'ORD-DEV-MOB-' . strtoupper(Str::random(5)),
+            'device_type' => 'mobile',
+            'carrier' => 'steadfast',
+        ]);
+        $desktopOrder = $this->createTestOrder([
+            'order_number' => 'ORD-DEV-DSK-' . strtoupper(Str::random(5)),
+            'device_type' => 'desktop',
+            'carrier' => null,
+        ]);
+
+        $mobRes = $this->getJson('/api/admin/orders?device_type=mobile&per_page=100');
+        $mobRes->assertStatus(200);
+        $mobNumbers = collect($mobRes->json('data'))->pluck('order_number')->all();
+        $this->assertContains($mobileOrder->order_number, $mobNumbers);
+        $this->assertNotContains($desktopOrder->order_number, $mobNumbers);
+
+        $carrierRes = $this->getJson('/api/admin/orders?carrier=steadfast&per_page=100');
+        $carrierRes->assertStatus(200);
+        $carrierNumbers = collect($carrierRes->json('data'))->pluck('order_number')->all();
+        $this->assertContains($mobileOrder->order_number, $carrierNumbers);
+        $this->assertNotContains($desktopOrder->order_number, $carrierNumbers);
+
+        $unbookedRes = $this->getJson('/api/admin/orders?carrier=none&per_page=100');
+        $unbookedRes->assertStatus(200);
+        $unbookedNumbers = collect($unbookedRes->json('data'))->pluck('order_number')->all();
+        $this->assertContains($desktopOrder->order_number, $unbookedNumbers);
+        $this->assertNotContains($mobileOrder->order_number, $unbookedNumbers);
+    }
 }
