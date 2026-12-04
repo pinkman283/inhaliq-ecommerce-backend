@@ -197,91 +197,190 @@ class AdminOrderController extends Controller
         $orders = $query->paginate($perPage);
 
         // Enrich each order with automated fraud & RTO return-risk metrics
-        $orders->getCollection()->transform(function ($order) {
-            $phone = $order->customer_phone;
-            $email = $order->customer_email;
-
-            $historyQuery = Order::where('id', '!=', $order->id);
-            if (!empty($phone)) {
-                $historyQuery->where('customer_phone', $phone);
-            } elseif (!empty($email)) {
-                $historyQuery->where('customer_email', $email);
-            } else {
-                $historyQuery->whereRaw('1 = 0');
-            }
-
-            $pastOrders = $historyQuery->select('id', 'order_status', 'payment_status')->get();
-            $totalPast = $pastOrders->count();
-            $cancelledOrReturned = $pastOrders->whereIn('order_status', ['cancelled', 'returned', 'refunded'])->count();
-            $deliveredPast = $pastOrders->where('order_status', 'delivered')->count();
-
-            // Calculate Fraud / Return Risk
-            if ($cancelledOrReturned >= 2 || ($totalPast > 0 && ($cancelledOrReturned / $totalPast) >= 0.5)) {
-                $riskLevel = 'high';
-                $fraudScore = 85;
-            } elseif ($order->payment_method === 'cash_on_delivery' && $totalPast === 0) {
-                $riskLevel = 'moderate';
-                $fraudScore = 35;
-            } elseif ($deliveredPast >= 2 && $cancelledOrReturned === 0) {
-                $riskLevel = 'low';
-                $fraudScore = 5;
-            } else {
-                $riskLevel = 'low';
-                $fraudScore = 15;
-            }
-
-            $order->risk_level = $riskLevel;
-            $order->fraud_score = $fraudScore;
-            $order->customer_order_count = $totalPast + 1;
-            $order->customer_return_count = $cancelledOrReturned;
-
-            return $order;
-        });
+        $orders->getCollection()->transform(fn ($order) => $this->enrichOrderRiskAndHistory($order));
 
         return response()->json($orders);
+    }
+
+    /**
+     * Compute customer order/return counts and heuristic fraud/RTO risk metrics consistently
+     * across both index() and show() without duplicating logic.
+     */
+    private function enrichOrderRiskAndHistory(Order $order): Order
+    {
+        $phone = $order->customer_phone;
+        $email = $order->customer_email;
+
+        $historyQuery = Order::where('id', '!=', $order->id);
+        if (!empty($phone)) {
+            $historyQuery->where('customer_phone', $phone);
+        } elseif (!empty($email)) {
+            $historyQuery->where('customer_email', $email);
+        } else {
+            $historyQuery->whereRaw('1 = 0');
+        }
+
+        $pastOrders = $historyQuery->select('id', 'order_status', 'payment_status')->get();
+        $totalPast = $pastOrders->count();
+        $cancelledOrReturned = $pastOrders->whereIn('order_status', ['cancelled', 'returned', 'refunded'])->count();
+        $deliveredPast = $pastOrders->where('order_status', 'delivered')->count();
+
+        $paymentMethod = strtolower((string) ($order->payment_method ?? ''));
+        if ($cancelledOrReturned >= 2 || ($totalPast > 0 && ($cancelledOrReturned / $totalPast) >= 0.5)) {
+            $riskLevel = 'high';
+            $fraudScore = 85;
+        } elseif (in_array($paymentMethod, ['cash_on_delivery', 'cod'], true) && $totalPast === 0) {
+            $riskLevel = 'moderate';
+            $fraudScore = 35;
+        } elseif ($deliveredPast >= 2 && $cancelledOrReturned === 0) {
+            $riskLevel = 'low';
+            $fraudScore = 5;
+        } else {
+            $riskLevel = 'low';
+            $fraudScore = 15;
+        }
+
+        $order->risk_level = $riskLevel;
+        $order->fraud_score = $fraudScore;
+        $order->customer_order_count = $totalPast + 1;
+        $order->customer_return_count = $cancelledOrReturned;
+
+        return $order;
     }
 
     public function show(Request $request, string $id): JsonResponse
     {
         $this->checkPermission($request, 'orders.view', 'orders.manage');
 
-        $query = Order::with([
-            'items.product',
+        $user = $request->user();
+        $isPrivileged = $user->isSuperAdmin() || $user->isAdmin();
+        $canManageOrders = $isPrivileged || $user->hasPermission('orders.manage');
+        $canManageReturns = $isPrivileged || $user->hasPermission('returns.manage') || $canManageOrders;
+        $canViewTelemetry = $isPrivileged || $user->hasPermission('analytics.view') || $user->hasPermission('settings.manage');
+        $canViewIp = $canViewTelemetry || $user->hasPermission('security.ip_block') || $user->hasPermission('customers.view') || $user->hasPermission('customers.manage');
+        $canViewFinancialDiagnostics = $isPrivileged
+            || $user->hasPermission('finance.reports_view')
+            || $user->hasPermission('finance.drilldown')
+            || $user->hasPermission('accounting.view')
+            || $user->hasPermission('accounting.manage');
+        $canViewAccountingLinks = $isPrivileged
+            || $user->hasPermission('accounting.view')
+            || $user->hasPermission('accounting.manage')
+            || $user->hasPermission('finance.reports_view');
+        $canViewCustomerProfile = $isPrivileged || $user->hasPermission('customers.view') || $user->hasPermission('customers.manage');
+        $canViewAuditLogs = $isPrivileged || $user->hasPermission('audit_logs.view');
+
+        $with = [
+            'items.product.primaryImage',
             'items.variant',
-            'user',
             'shipments',
             'latestShipment',
-            'returns',
+            'returns.items.product',
             'latestReturn',
             'timelineEvents',
-            'payments',
+            'payments.createdByUser:id,name',
             'salesInvoice',
+            'cashierUser:id,name',
+            'posRegisterSession:id,pos_register_id,opened_at,closed_at,status',
+            'posRegisterSession.posRegister:id,name',
             'adjustments.items',
-            'adjustments.journalEntry',
-            'adjustments.reversalJournalEntry',
             'adjustments.orderReturn',
             'adjustments.orderPayment',
             'adjustments.storeCreditTransaction',
-            'adjustments.createdBy',
-            'adjustments.approvedBy',
-            'adjustments.issuedBy',
-            'adjustments.reversedBy',
+            'adjustments.createdBy:id,name',
+            'adjustments.approvedBy:id,name',
+            'adjustments.issuedBy:id,name',
+            'adjustments.reversedBy:id,name',
             'conversionDispatches',
-        ]);
+        ];
+
+        if ($canViewCustomerProfile) {
+            $with[] = 'user:id,name,email,phone,customer_id,customer_type,status,created_at';
+        }
+        if ($canViewAccountingLinks) {
+            $with[] = 'adjustments.journalEntry';
+            $with[] = 'adjustments.reversalJournalEntry';
+        }
+
+        $query = Order::with($with);
 
         $order = ctype_digit($id)
             ? $query->findOrFail((int) $id)
             : $query->where('order_number', $id)->firstOrFail();
 
-        $order->makeVisible([
-            'ip_address',
-            'telemetry_session_id',
-            'ga_client_id',
-            'ga_session_id',
-            'fbp',
+        $this->enrichOrderRiskAndHistory($order);
+
+        // Complete chronological timeline in memory (never mutates DB during GET)
+        $order->setRelation('timelineEvents', OrderTimelineService::buildReadOnlyTimeline($order));
+
+        // Authoritative financial settlement breakdown
+        $financialSummary = app(\App\Services\RefundAdjustmentService::class)->buildOrderFinancialSummary($order);
+        $order->setAttribute('financial_summary', $financialSummary);
+        $order->setAttribute('gross_total', $financialSummary['gross_total']);
+        $order->setAttribute('paid_amount', $financialSummary['paid_amount']);
+        $order->setAttribute('effective_collectible_total', $financialSummary['effective_collectible_total']);
+        $order->setAttribute('outstanding_balance', $financialSummary['outstanding_balance']);
+
+        $order->setAttribute('valid_transitions', $canManageOrders ? (self::VALID_TRANSITIONS[$order->order_status] ?? []) : []);
+        $order->setAttribute('capabilities', [
+            'can_manage_orders' => $canManageOrders,
+            'can_manage_returns' => $canManageReturns,
+            'can_view_telemetry' => $canViewTelemetry,
+            'can_view_ip' => $canViewIp,
+            'can_view_financial_diagnostics' => $canViewFinancialDiagnostics,
+            'can_view_accounting' => $canViewAccountingLinks,
+            'can_view_customer_profile' => $canViewCustomerProfile,
+            'can_view_audit_logs' => $canViewAuditLogs,
         ]);
 
-        return response()->json($order);
+        // Gate sensitive IP, telemetry, and margin diagnostics by explicit permissions
+        $visibleOrderFields = [];
+        if ($canViewIp) {
+            $visibleOrderFields[] = 'ip_address';
+        }
+        if ($canViewTelemetry) {
+            $visibleOrderFields[] = 'fbp';
+            $visibleOrderFields[] = 'telemetry_session_id';
+            $visibleOrderFields[] = 'ga_client_id';
+            $visibleOrderFields[] = 'ga_session_id';
+        }
+        if ($canViewFinancialDiagnostics) {
+            $visibleOrderFields[] = 'cogs_amount';
+            $visibleOrderFields[] = 'gross_profit';
+            $order->items->each(function ($item) {
+                $item->makeVisible(['cogs_unit_cost', 'cogs_total', 'gross_profit']);
+            });
+
+            $cogs = round((float) ($order->cogs_amount ?? 0.00), 2);
+            $grossProfit = round((float) ($order->gross_profit ?? 0.00), 2);
+            $netProductSales = max(0.00, round((float) $order->subtotal - (float) $order->discount_amount, 2));
+            $order->setAttribute('financial_diagnostics', [
+                'cogs_amount' => $cogs,
+                'gross_profit' => $grossProfit,
+                'gross_margin_percent' => $netProductSales > 0 ? round(($grossProfit / $netProductSales) * 100, 2) : 0.00,
+            ]);
+        }
+
+        if (!empty($visibleOrderFields)) {
+            $order->makeVisible($visibleOrderFields);
+        }
+
+        $hasFbp = !empty($order->fbp);
+        $rawFbp = $order->fbp ? (string) $order->fbp : null;
+        if (!$canViewTelemetry) {
+            // Keep conversion dispatches sanitized (no raw request/response excerpts for non-telemetry roles)
+            $order->conversionDispatches->each(function ($dispatch) {
+                $dispatch->makeHidden(['request_payload', 'response_excerpt']);
+            });
+        }
+
+        $payload = $order->toArray();
+        $payload['has_fbp'] = $hasFbp;
+        if (!$canViewTelemetry) {
+            $payload['fbp'] = $rawFbp !== null ? ('fb.••••' . substr($rawFbp, -4)) : null;
+        }
+
+        return response()->json($payload);
     }
 
     public function store(Request $request): JsonResponse

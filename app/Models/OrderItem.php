@@ -21,6 +21,9 @@ class OrderItem extends Model
         'product_image',
         'variant_name',
         'unit_price',
+        'original_unit_price',
+        'is_price_overridden',
+        'override_reason',
         'cogs_unit_cost',
         'cogs_total',
         'quantity',
@@ -32,6 +35,10 @@ class OrderItem extends Model
         'variant_attributes',
     ];
 
+    protected $appends = [
+        'net_unit_price',
+    ];
+
     protected $hidden = [
         'cogs_unit_cost',
         'cogs_total',
@@ -40,6 +47,8 @@ class OrderItem extends Model
 
     protected $casts = [
         'unit_price' => 'float',
+        'original_unit_price' => 'float',
+        'is_price_overridden' => 'boolean',
         'cogs_unit_cost' => 'float',
         'cogs_total' => 'float',
         'quantity' => 'integer',

@@ -119,7 +119,7 @@ class PhaseA4DiagnosticsAndPermissionsTest extends TestCase
         $this->postJson('/api/admin/integrations/conversion-dispatches/recover')->assertStatus(403);
         $this->postJson('/api/admin/integrations/ga4/test')->assertStatus(403);
 
-        // Order viewer sees per-order dispatches & masked/explicit fbp on order detail
+        // Order viewer sees sanitized conversion dispatches & masked fbp on order detail
         $orderViewer = User::factory()->create([
             'role' => 'staff',
             'status' => 'active',
@@ -127,10 +127,20 @@ class PhaseA4DiagnosticsAndPermissionsTest extends TestCase
         ]);
         Sanctum::actingAs($orderViewer, ['admin:access']);
         $orderRes = $this->getJson("/api/admin/orders/{$order->id}")->assertOk();
-        $orderRes->assertJsonPath('fbp', 'fb.1.1700000333.88990011');
+        $orderRes->assertJsonPath('has_fbp', true);
+        $orderRes->assertJsonPath('fbp', 'fb.••••0011');
+        $this->assertStringNotContainsString('1700000333.88990011', json_encode($orderRes->json()));
         $orderRes->assertJsonPath('analytics_consent', true);
         $orderRes->assertJsonPath('marketing_consent', true);
         $orderRes->assertJsonPath('conversion_dispatches.0.id', $failedDispatch->id);
+
+        // Authorized analytics.view user receives full unmasked fbp
+        Sanctum::actingAs($analyst, ['admin:access']);
+        $analyst->permissions = ['orders.view', 'analytics.view'];
+        $analyst->save();
+        $this->getJson("/api/admin/orders/{$order->id}")
+            ->assertOk()
+            ->assertJsonPath('fbp', 'fb.1.1700000333.88990011');
     }
 
     public function test_settings_manager_can_configure_live_test_and_retry_without_leaking_secrets(): void

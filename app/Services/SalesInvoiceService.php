@@ -313,6 +313,9 @@ class SalesInvoiceService
                 ];
             });
 
+        $summary = app(RefundAdjustmentService::class)->buildOrderFinancialSummary($order);
+        $invoiceTotal = round((float) $invoice->total_amount, 2);
+
         return [
             'invoice_id' => $invoice->id,
             'invoice_number' => $invoice->invoice_number,
@@ -356,9 +359,17 @@ class SalesInvoiceService
             'financials' => [
                 'subtotal' => (float) $invoice->subtotal,
                 'discount_amount' => (float) $invoice->discount_amount,
+                'shipping_discount_amount' => $summary['shipping_discount_amount'],
                 'tax_amount' => (float) $invoice->tax_amount,
                 'shipping_amount' => (float) $invoice->shipping_amount,
-                'total_amount' => (float) $invoice->total_amount,
+                'store_credit_amount' => $summary['store_credit_amount'],
+                'gross_total' => round($invoiceTotal + $summary['store_credit_amount'], 2),
+                'total_amount' => $invoiceTotal,
+                'non_cash_credited_amount' => $summary['non_cash_credited_amount'],
+                'effective_collectible_total' => max(0.00, round($invoiceTotal - $summary['non_cash_credited_amount'], 2)),
+                'paid_amount' => $summary['paid_amount'],
+                'refunded_amount' => $summary['refunded_amount'],
+                'outstanding_balance' => $summary['outstanding_balance'],
                 'cash_received' => (float) $order->cash_received,
                 'change_returned' => (float) $order->change_returned,
                 'payment_transaction_id' => $order->payment_transaction_id,

@@ -421,13 +421,20 @@ class CheckoutIntegrityTest extends TestCase
         $res1->assertStatus(201);
         $orderId = $res1->json('order.id');
 
-        // Check journal entries for this order
+        // Under IFRS 15, online COD revenue is not recognized while pending checkout
+        $pendingCount = JournalEntry::where('reference_type', 'Order')->where('reference_id', $orderId)->count();
+        $this->assertEquals(0, $pendingCount);
+
+        // Delivery triggers revenue & COGS recognition once
+        $order = Order::findOrFail($orderId);
+        $order->update(['order_status' => 'delivered']);
         $count1 = JournalEntry::where('reference_type', 'Order')->where('reference_id', $orderId)->count();
         $this->assertEquals(1, $count1);
 
-        // Replay
+        // Idempotent checkout replay and duplicate postOrderSale call must never post a second entry
         $res2 = $this->withHeader('X-Idempotency-Key', $key)->postJson('/api/orders', $payload);
         $res2->assertStatus(201);
+        \App\Services\AccountingService::postOrderSale($order->fresh());
 
         $count2 = JournalEntry::where('reference_type', 'Order')->where('reference_id', $orderId)->count();
         $this->assertEquals(1, $count2, 'Duplicate journal entries created on idempotent replay!');

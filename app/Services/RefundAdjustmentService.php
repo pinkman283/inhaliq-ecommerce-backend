@@ -69,6 +69,64 @@ class RefundAdjustmentService
     }
 
     /**
+     * Authoritative order-level financial settlement breakdown for Admin Order Detail & Invoice views.
+     * Distinguishes Gross Order Value, Store Credit Applied, Net Collectible, Paid, Refunded, and Balance Due.
+     *
+     * @return array<string, float>
+     */
+    public function buildOrderFinancialSummary(Order $order): array
+    {
+        $eligibility = $this->calculateEligibility($order);
+        $subtotal = round((float) $order->subtotal, 2);
+        $discountAmount = round((float) $order->discount_amount, 2);
+        $shippingAmount = round((float) $order->shipping_amount, 2);
+        $taxAmount = round((float) $order->tax_amount, 2);
+        $storeCreditAmount = round((float) ($order->store_credit_amount ?? 0.00), 2);
+        $netTotal = $eligibility['order_total'];
+        $grossTotal = round($netTotal + $storeCreditAmount, 2);
+
+        $shippingDiscountAmount = 0.00;
+        if (!empty($order->promotion_discount_details) && is_array($order->promotion_discount_details)) {
+            foreach ($order->promotion_discount_details as $pdd) {
+                if (($pdd['discount_type'] ?? '') === 'free_shipping') {
+                    $shippingDiscountAmount += (float) ($pdd['discount_amount'] ?? 0.00);
+                }
+            }
+        }
+        $shippingDiscountAmount = round($shippingDiscountAmount, 2);
+
+        $isClosedWithoutCollection = in_array($order->order_status, ['cancelled', 'refunded'], true)
+            || $order->payment_status === 'refunded';
+
+        $outstandingBalance = $isClosedWithoutCollection
+            ? 0.00
+            : $eligibility['remaining_receivable_adjustable'];
+
+        $paidAmount = $eligibility['effective_paid'];
+        $refundedAmount = $eligibility['already_refunded'];
+
+        return [
+            'subtotal' => $subtotal,
+            'discount_amount' => $discountAmount,
+            'shipping_discount_amount' => $shippingDiscountAmount,
+            'shipping_amount' => $shippingAmount,
+            'tax_amount' => $taxAmount,
+            'store_credit_amount' => $storeCreditAmount,
+            'gross_total' => $grossTotal,
+            'net_total' => $netTotal,
+            'total_amount' => $netTotal,
+            'non_cash_credited_amount' => $eligibility['non_cash_credited'],
+            'effective_collectible_total' => $eligibility['effective_collectible_total'],
+            'paid_amount' => $paidAmount,
+            'refunded_amount' => $refundedAmount,
+            'net_collected_amount' => round($paidAmount - $refundedAmount, 2),
+            'outstanding_balance' => $outstandingBalance,
+            'remaining_monetary_refundable' => $eligibility['remaining_monetary_refundable'],
+            'remaining_receivable_adjustable' => $eligibility['remaining_receivable_adjustable'],
+        ];
+    }
+
+    /**
      * Create a Draft or Pending-Approval RefundAdjustment document.
      */
     public function createDraft(Order $order, array $data, ?User $actor = null): RefundAdjustment
