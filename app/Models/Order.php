@@ -56,6 +56,11 @@ class Order extends Model
         'tax_amount',
         'shipping_amount',
         'discount_amount',
+        'promo_discount_amount',
+        'manual_discount_amount',
+        'order_manual_discount',
+        'additional_charges',
+        'additional_charges_total',
         'total_amount',
         'cogs_amount',
         'gross_profit',
@@ -113,6 +118,11 @@ class Order extends Model
             'tax_amount' => 'float',
             'shipping_amount' => 'float',
             'discount_amount' => 'float',
+            'promo_discount_amount' => 'float',
+            'manual_discount_amount' => 'float',
+            'order_manual_discount' => 'array',
+            'additional_charges' => 'array',
+            'additional_charges_total' => 'float',
             'store_credit_amount' => 'float',
             'amount_collected_courier' => 'float',
             'amount_remitted_merchant' => 'float',
@@ -153,6 +163,10 @@ class Order extends Model
 
     public function getInvoiceNumberAttribute(): ?string
     {
+        if ($this->relationLoaded('activeSalesInvoice') && $this->getRelation('activeSalesInvoice')) {
+            return $this->getRelation('activeSalesInvoice')?->invoice_number;
+        }
+
         if ($this->relationLoaded('salesInvoice')) {
             return $this->getRelation('salesInvoice')?->invoice_number;
         }
@@ -164,9 +178,52 @@ class Order extends Model
         return $this->salesInvoice()->value('invoice_number');
     }
 
+    /**
+     * Authoritative non-void invoice for order display/legacy callers:
+     * resolves active (issued/draft) revision first, or non-superseded cancelled invoice;
+     * never treats void/superseded historical revisions as valid active invoices.
+     */
     public function salesInvoice(): HasOne
     {
-        return $this->hasOne(SalesInvoice::class);
+        return $this->hasOne(SalesInvoice::class)
+            ->whereNull('superseded_by_invoice_id')
+            ->where('status', '!=', SalesInvoice::STATUS_VOID)
+            ->orderByDesc('revision_number')
+            ->orderByDesc('id');
+    }
+
+    /**
+     * Strictly active invoice (`draft` or `issued`) excluding cancelled and void invoices.
+     */
+    public function activeSalesInvoice(): HasOne
+    {
+        return $this->hasOne(SalesInvoice::class)
+            ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+            ->orderByDesc('revision_number')
+            ->orderByDesc('id');
+    }
+
+    /**
+     * Latest persisted invoice record regardless of status (including void/cancelled history).
+     */
+    public function latestSalesInvoice(): HasOne
+    {
+        return $this->hasOne(SalesInvoice::class)->latestOfMany('id');
+    }
+
+    /**
+     * Complete immutable revision history for this order.
+     */
+    public function salesInvoices(): HasMany
+    {
+        return $this->hasMany(SalesInvoice::class)
+            ->orderByDesc('revision_number')
+            ->orderByDesc('id');
+    }
+
+    public function amendments(): HasMany
+    {
+        return $this->hasMany(OrderAmendment::class)->orderByDesc('id');
     }
 
     public function user(): BelongsTo
@@ -295,6 +352,37 @@ class Order extends Model
     }
 
     /**
+     * Sum completed refund vouchers issued specifically to settle pre-delivery amendment overpayments.
+     */
+    public function getAmendmentOverpaymentSettledAmountAttribute(): float
+    {
+        if ($this->relationLoaded('payments')) {
+            $settled = (float) $this->payments
+                ->where('status', 'completed')
+                ->where('type', 'refund')
+                ->where('provider', 'amendment_overpayment')
+                ->sum('amount');
+        } else {
+            $settled = (float) $this->payments()
+                ->where('status', 'completed')
+                ->where('type', 'refund')
+                ->where('provider', 'amendment_overpayment')
+                ->sum('amount');
+        }
+
+        return round($settled, 2);
+    }
+
+    /**
+     * Net funds currently held against this order (gross paid minus settled amendment overpayments).
+     * Post-delivery defect/return refunds never reduce net applied funds so AR is never artificially re-opened.
+     */
+    public function getNetAppliedPaidAmountAttribute(): float
+    {
+        return max(0.00, round($this->paid_amount - $this->amendment_overpayment_settled_amount, 2));
+    }
+
+    /**
      * Effective collectible order total after approved non-cash receivable waivers.
      */
     public function getEffectiveCollectibleTotalAttribute(): float
@@ -306,14 +394,14 @@ class Order extends Model
     }
 
     /**
-     * Compute outstanding remaining receivable balance without inflating AR for cash refunds.
+     * Compute outstanding remaining receivable balance without inflating AR for post-sale cash refunds.
      */
     public function getOutstandingBalanceAttribute(): float
     {
         $collectibleTotal = $this->effective_collectible_total;
-        $paid = $this->paid_amount;
+        $appliedPaid = $this->net_applied_paid_amount;
 
-        return max(0.00, round($collectibleTotal - $paid, 2));
+        return max(0.00, round($collectibleTotal - $appliedPaid, 2));
     }
 
     /**
@@ -358,20 +446,25 @@ class Order extends Model
         $refunded = round((float) ($this->amount_refunded ?? 0), 2);
         $nonCashCredited = round((float) ($this->non_cash_credited_amount ?? 0), 2);
         $paid = $this->paid_amount;
+        $amendmentSettled = $this->amendment_overpayment_settled_amount;
+        $appliedPaid = max(0.00, round($paid - $amendmentSettled, 2));
+        $postSaleRefunded = max(0.00, round($refunded - $amendmentSettled, 2));
 
         $newStatus = 'pending';
 
-        if ($paid > 0 && $refunded >= $paid) {
+        if ($paid > 0 && $postSaleRefunded >= $appliedPaid && $postSaleRefunded > 0) {
             $newStatus = 'refunded';
-        } elseif ($refunded >= $collectibleTotal && $collectibleTotal > 0) {
+        } elseif ($postSaleRefunded >= $collectibleTotal && $collectibleTotal > 0 && $postSaleRefunded > 0) {
             $newStatus = 'refunded';
-        } elseif ($refunded > 0) {
+        } elseif ($postSaleRefunded > 0) {
             $newStatus = 'partially_refunded';
-        } elseif ($nonCashCredited > 0 && $paid >= $collectibleTotal && $total > 0) {
+        } elseif ($paid > 0 && $refunded >= $paid && $amendmentSettled <= 0) {
+            $newStatus = 'refunded';
+        } elseif ($nonCashCredited > 0 && $appliedPaid >= $collectibleTotal && $total > 0) {
             $newStatus = 'paid';
-        } elseif ($paid >= $total && $total > 0) {
+        } elseif ($appliedPaid >= $collectibleTotal && ($total > 0 || (float) ($this->store_credit_amount ?? 0) > 0)) {
             $newStatus = 'paid';
-        } elseif ($paid > 0) {
+        } elseif ($appliedPaid > 0) {
             $newStatus = 'partially_paid';
         }
 
@@ -380,6 +473,7 @@ class Order extends Model
         $this->update(['payment_status' => $newStatus]);
 
         SalesInvoice::where('order_id', $this->id)
+            ->where('status', '!=', SalesInvoice::STATUS_VOID)
             ->update(['payment_status_snapshot' => $newStatus]);
 
         // Emit Purchase strictly on genuine unpaid/pending/partial -> paid transition

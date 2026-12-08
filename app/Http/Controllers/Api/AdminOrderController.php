@@ -120,7 +120,7 @@ class AdminOrderController extends Controller
                   ->orWhere('customer_phone', 'like', "%{$search}%")
                   ->orWhere('tracking_code', 'like', "%{$search}%")
                   ->orWhere('carrier', 'like', "%{$search}%")
-                  ->orWhereHas('salesInvoice', function ($iq) use ($search) {
+                  ->orWhereHas('salesInvoices', function ($iq) use ($search) {
                       $iq->where('invoice_number', 'like', "%{$search}%");
                   });
                 if (ctype_digit($search)) {
@@ -255,6 +255,11 @@ class AdminOrderController extends Controller
         $user = $request->user();
         $isPrivileged = $user->isSuperAdmin() || $user->isAdmin();
         $canManageOrders = $isPrivileged || $user->hasPermission('orders.manage');
+        $canOverridePrice = $isPrivileged || $user->hasPermission('orders.price_override');
+        $canApproveDiscounts = $isPrivileged
+            || $user->hasPermission('orders.approve_discounts')
+            || $user->hasPermission('accounting.manage')
+            || $user->hasPermission('finance.manage');
         $canManageReturns = $isPrivileged || $user->hasPermission('returns.manage') || $canManageOrders;
         $canViewTelemetry = $isPrivileged || $user->hasPermission('analytics.view') || $user->hasPermission('settings.manage');
         $canViewIp = $canViewTelemetry || $user->hasPermission('security.ip_block') || $user->hasPermission('customers.view') || $user->hasPermission('customers.manage');
@@ -324,6 +329,8 @@ class AdminOrderController extends Controller
         $order->setAttribute('valid_transitions', $canManageOrders ? (self::VALID_TRANSITIONS[$order->order_status] ?? []) : []);
         $order->setAttribute('capabilities', [
             'can_manage_orders' => $canManageOrders,
+            'can_override_price' => $canOverridePrice,
+            'can_approve_discounts' => $canApproveDiscounts,
             'can_manage_returns' => $canManageReturns,
             'can_view_telemetry' => $canViewTelemetry,
             'can_view_ip' => $canViewIp,
@@ -647,8 +654,13 @@ class AdminOrderController extends Controller
             if ($newStatus === 'shipped' && !$order->shipped_at) {
                 $validated['shipped_at'] = now();
             }
-            if ($newStatus === 'delivered' && !$order->delivered_at) {
-                $validated['delivered_at'] = now();
+            if ($newStatus === 'delivered') {
+                if ($overpaymentBlock = $this->unsettledOverpaymentDeliveryBlock($order)) {
+                    return $overpaymentBlock;
+                }
+                if (!$order->delivered_at) {
+                    $validated['delivered_at'] = now();
+                }
             }
 
             if ($newStatus === 'cancelled' && $oldStatus !== 'cancelled') {
@@ -852,8 +864,13 @@ class AdminOrderController extends Controller
         if ($newStatus === 'shipped' && !$order->shipped_at) {
             $order->shipped_at = now();
         }
-        if ($newStatus === 'delivered' && !$order->delivered_at) {
-            $order->delivered_at = now();
+        if ($newStatus === 'delivered') {
+            if ($overpaymentBlock = $this->unsettledOverpaymentDeliveryBlock($order)) {
+                return $overpaymentBlock;
+            }
+            if (!$order->delivered_at) {
+                $order->delivered_at = now();
+            }
         }
 
         // If transitioning to cancelled from non-delivered, restore variant stock, store credit, accounting & promotions
@@ -1123,6 +1140,25 @@ class AdminOrderController extends Controller
             return "Order #{$order->order_number} has active return/RTO records that must be preserved.";
         }
 
+        if ($order->amendments()->exists()) {
+            return "Order #{$order->order_number} has immutable amendment history (AMD-*) that must be preserved.";
+        }
+
+        return null;
+    }
+
+    private function unsettledOverpaymentDeliveryBlock(Order $order): ?JsonResponse
+    {
+        $netPaid = round((float) $order->net_applied_paid_amount, 2);
+        $total = round((float) $order->total_amount, 2);
+        $excess = round($netPaid - $total, 2);
+
+        if ($excess > 0.01) {
+            return response()->json([
+                'message' => "Order #{$order->order_number} has an unsettled amendment overpayment of ৳" . number_format($excess, 2) . ". Settle or convert excess customer advances before marking delivered.",
+            ], 422);
+        }
+
         return null;
     }
 
@@ -1324,7 +1360,7 @@ class AdminOrderController extends Controller
         $itemCount = $order->items->sum('quantity');
         $suggestedWeight = max(0.5, round($itemCount * 0.4, 2));
 
-        $codAmount = $order->payment_status === 'paid' ? 0.00 : (float) $order->total_amount;
+        $codAmount = $order->payment_status === 'paid' ? 0.00 : round((float) $order->outstanding_balance, 2);
 
         return response()->json([
             'order_id' => $order->id,

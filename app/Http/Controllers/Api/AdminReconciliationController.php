@@ -57,9 +57,14 @@ class AdminReconciliationController extends Controller
             return $normalDebit ? round($deb - $cred, 2) : round($cred - $deb, 2);
         };
 
-        // 1. Accounts Receivable (1100): Non-COD unpaid orders vs GL 1100
+        // 1. Accounts Receivable (1100): Delivered / POS non-COD unpaid orders vs GL 1100
+        // Pre-delivery non-COD advances belong exclusively in GL 2020 until delivery recognizes AR/revenue.
         $arGl = $getGlBalance('1100', true);
         $arSubledger = round((float) Order::where('order_status', '!=', 'cancelled')
+            ->where(function ($q) {
+                $q->where('order_status', 'delivered')
+                    ->orWhere('order_source', 'pos');
+            })
             ->whereNotIn('payment_status', ['paid', 'refunded'])
             ->whereNotIn('payment_method', ['cash_on_delivery', 'cod'])
             ->with('payments')

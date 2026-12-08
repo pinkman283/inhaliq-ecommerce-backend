@@ -53,9 +53,11 @@ class RefundAdjustmentService
         }
 
         $effectivePaid = round($effectivePaid, 2);
+        $amendmentSettled = round((float) $order->amendment_overpayment_settled_amount, 2);
+        $appliedPaid = round(max(0.00, $effectivePaid - $amendmentSettled), 2);
         $alreadyRefunded = round((float) ($order->amount_refunded ?? 0.00), 2);
         $remainingMonetaryRefundable = round(max(0.00, $effectivePaid - $alreadyRefunded), 2);
-        $remainingReceivableAdjustable = round(max(0.00, $effectiveCollectible - $effectivePaid), 2);
+        $remainingReceivableAdjustable = round(max(0.00, $effectiveCollectible - $appliedPaid), 2);
 
         return [
             'order_total' => $orderTotal,
@@ -76,9 +78,27 @@ class RefundAdjustmentService
      */
     public function buildOrderFinancialSummary(Order $order): array
     {
+        $order->loadMissing('items');
         $eligibility = $this->calculateEligibility($order);
         $subtotal = round((float) $order->subtotal, 2);
         $discountAmount = round((float) $order->discount_amount, 2);
+        $manualDiscountAmount = round((float) ($order->manual_discount_amount ?? 0.00), 2);
+        $promoDiscountAmount = round((float) ($order->promo_discount_amount ?? 0.00), 2);
+        if ($promoDiscountAmount <= 0 && $manualDiscountAmount <= 0 && $discountAmount > 0) {
+            $promoDiscountAmount = $discountAmount;
+        }
+        $orderManualDiscount = is_array($order->order_manual_discount) ? $order->order_manual_discount : null;
+        $orderManualDiscountAmount = round((float) ($orderManualDiscount['amount'] ?? 0.00), 2);
+        $itemManualDiscountAmount = round((float) $order->items->sum('manual_discount_amount'), 2);
+        if ($itemManualDiscountAmount <= 0 && $manualDiscountAmount > $orderManualDiscountAmount) {
+            $itemManualDiscountAmount = round(max(0.00, $manualDiscountAmount - $orderManualDiscountAmount), 2);
+        }
+        $additionalCharges = is_array($order->additional_charges) ? array_values($order->additional_charges) : [];
+        $additionalChargesTotal = round((float) ($order->additional_charges_total ?? collect($additionalCharges)->sum(fn ($c) => (float) ($c['amount'] ?? 0.0))), 2);
+        $taxableAdditionalChargesTotal = round((float) collect($additionalCharges)
+            ->filter(fn ($c) => !empty($c['is_taxable']))
+            ->sum(fn ($c) => (float) ($c['amount'] ?? 0.0)), 2);
+
         $shippingAmount = round((float) $order->shipping_amount, 2);
         $taxAmount = round((float) $order->tax_amount, 2);
         $storeCreditAmount = round((float) ($order->store_credit_amount ?? 0.00), 2);
@@ -108,6 +128,14 @@ class RefundAdjustmentService
         return [
             'subtotal' => $subtotal,
             'discount_amount' => $discountAmount,
+            'promo_discount_amount' => $promoDiscountAmount,
+            'manual_discount_amount' => $manualDiscountAmount,
+            'item_manual_discount_amount' => $itemManualDiscountAmount,
+            'order_manual_discount_amount' => $orderManualDiscountAmount,
+            'order_manual_discount' => $orderManualDiscount,
+            'additional_charges_total' => $additionalChargesTotal,
+            'taxable_additional_charges_total' => $taxableAdditionalChargesTotal,
+            'additional_charges' => $additionalCharges,
             'shipping_discount_amount' => $shippingDiscountAmount,
             'shipping_amount' => $shippingAmount,
             'tax_amount' => $taxAmount,

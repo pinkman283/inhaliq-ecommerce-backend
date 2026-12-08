@@ -496,14 +496,24 @@ class DocumentIdentityIntegrityTest extends TestCase
             ->assertJsonStructure(['backups', 'stats' => ['total_orders', 'total_invoices']]);
 
         // Historical backfill integrity & idempotency:
-        // 1. Global DB maintains 0 duplicate invoices per order
-        $duplicateInvoicesPerOrder = DB::table('sales_invoices')
+        // 1. Global DB maintains at most 1 active (draft/issued) invoice per order
+        //    and 0 duplicate (order_id, revision_number) entries across superseded revisions
+        $duplicateActiveInvoicesPerOrder = DB::table('sales_invoices')
             ->select('order_id')
             ->whereNotNull('order_id')
+            ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
             ->groupBy('order_id')
             ->havingRaw('COUNT(*) > 1')
             ->count();
-        $this->assertSame(0, $duplicateInvoicesPerOrder);
+        $this->assertSame(0, $duplicateActiveInvoicesPerOrder);
+
+        $duplicateRevisionsPerOrder = DB::table('sales_invoices')
+            ->select('order_id', 'revision_number')
+            ->whereNotNull('order_id')
+            ->groupBy('order_id', 'revision_number')
+            ->havingRaw('COUNT(*) > 1')
+            ->count();
+        $this->assertSame(0, $duplicateRevisionsPerOrder);
 
         // 2. Deterministic backfill handles active, cancelled, and soft-deleted legacy orders idempotently
         $legacyPending = Order::create([

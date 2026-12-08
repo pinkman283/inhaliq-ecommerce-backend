@@ -74,7 +74,13 @@ class AdminSalesController extends Controller
         ])->findOrFail($id);
 
         $salesInvoiceService = app(SalesInvoiceService::class);
-        $invoice = $salesInvoiceService->getOrIssueForOrder($order, $request->user()?->id);
+        if ($request->filled('invoice_id')) {
+            $invoice = \App\Models\SalesInvoice::with('items')
+                ->where('order_id', $order->id)
+                ->findOrFail((int) $request->input('invoice_id'));
+        } else {
+            $invoice = $salesInvoiceService->getOrIssueForOrder($order, $request->user()?->id);
+        }
 
         return response()->json($salesInvoiceService->buildInvoicePayload($order, $invoice));
     }
@@ -163,7 +169,7 @@ class AdminSalesController extends Controller
                   ->orWhere('customer_email', 'like', "%{$search}%")
                   ->orWhere('customer_phone', 'like', "%{$search}%")
                   ->orWhere('payment_transaction_id', 'like', "%{$search}%")
-                  ->orWhereHas('salesInvoice', function ($iq) use ($search) {
+                  ->orWhereHas('salesInvoices', function ($iq) use ($search) {
                       $iq->where('invoice_number', 'like', "%{$search}%");
                   });
             });

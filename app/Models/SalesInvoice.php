@@ -3,9 +3,11 @@
 namespace App\Models;
 
 use App\Services\DocumentSequenceService;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use LogicException;
 
 class SalesInvoice extends Model
@@ -18,6 +20,8 @@ class SalesInvoice extends Model
     private const IMMUTABLE_AFTER_ISSUE = [
         'invoice_number',
         'order_id',
+        'revision_number',
+        'previous_invoice_id',
         'order_number_snapshot',
         'order_source',
         'customer_name',
@@ -27,9 +31,13 @@ class SalesInvoice extends Model
         'billing_address',
         'subtotal',
         'discount_amount',
+        'promo_discount_amount',
+        'manual_discount_amount',
         'tax_amount',
+        'additional_charges_total',
         'shipping_amount',
         'total_amount',
+        'pricing_breakdown',
         'currency',
         'payment_method',
         'issued_at',
@@ -40,6 +48,9 @@ class SalesInvoice extends Model
         'invoice_number',
         'order_id',
         'status',
+        'revision_number',
+        'previous_invoice_id',
+        'superseded_by_invoice_id',
         'order_number_snapshot',
         'order_source',
         'customer_name',
@@ -49,9 +60,13 @@ class SalesInvoice extends Model
         'billing_address',
         'subtotal',
         'discount_amount',
+        'promo_discount_amount',
+        'manual_discount_amount',
         'tax_amount',
+        'additional_charges_total',
         'shipping_amount',
         'total_amount',
+        'pricing_breakdown',
         'currency',
         'payment_status_snapshot',
         'payment_method',
@@ -66,13 +81,20 @@ class SalesInvoice extends Model
     protected function casts(): array
     {
         return [
+            'revision_number' => 'integer',
+            'previous_invoice_id' => 'integer',
+            'superseded_by_invoice_id' => 'integer',
             'shipping_address' => 'array',
             'billing_address' => 'array',
             'subtotal' => 'float',
             'discount_amount' => 'float',
+            'promo_discount_amount' => 'float',
+            'manual_discount_amount' => 'float',
             'tax_amount' => 'float',
+            'additional_charges_total' => 'float',
             'shipping_amount' => 'float',
             'total_amount' => 'float',
+            'pricing_breakdown' => 'array',
             'issued_at' => 'datetime',
             'cancelled_at' => 'datetime',
             'metadata' => 'array',
@@ -84,6 +106,7 @@ class SalesInvoice extends Model
         static::creating(function (SalesInvoice $invoice) {
             $status = $invoice->status ?: self::STATUS_ISSUED;
             $invoice->status = $status;
+            $invoice->revision_number = $invoice->revision_number ?: 1;
 
             if ($status === self::STATUS_DRAFT) {
                 $invoice->invoice_number = null;
@@ -123,6 +146,18 @@ class SalesInvoice extends Model
                     }
                 }
 
+                if ($invoice->isDirty('superseded_by_invoice_id')) {
+                    $originalSuperseder = $invoice->getRawOriginal('superseded_by_invoice_id');
+                    $validSingleSupersede = $originalStatus === self::STATUS_ISSUED
+                        && $invoice->status === self::STATUS_VOID
+                        && $originalSuperseder === null
+                        && $invoice->superseded_by_invoice_id !== null;
+
+                    if (!$validSingleSupersede) {
+                        throw new LogicException('Superseding invoice link can only be set once when voiding an issued invoice.');
+                    }
+                }
+
                 foreach (self::IMMUTABLE_AFTER_ISSUE as $protectedField) {
                     if ($invoice->isDirty($protectedField)) {
                         throw new LogicException("Field '{$protectedField}' is immutable once a sales invoice has been issued.");
@@ -145,9 +180,39 @@ class SalesInvoice extends Model
         ], true);
     }
 
+    public function scopeActive(Builder $query): Builder
+    {
+        return $query->whereIn('status', [self::STATUS_DRAFT, self::STATUS_ISSUED]);
+    }
+
+    public function isSuperseded(): bool
+    {
+        return $this->status === self::STATUS_VOID && $this->superseded_by_invoice_id !== null;
+    }
+
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class)->withTrashed();
+    }
+
+    public function previousInvoice(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'previous_invoice_id');
+    }
+
+    public function supersededBy(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'superseded_by_invoice_id');
+    }
+
+    public function amendmentAsPrevious(): HasOne
+    {
+        return $this->hasOne(OrderAmendment::class, 'previous_invoice_id');
+    }
+
+    public function amendmentAsNew(): HasOne
+    {
+        return $this->hasOne(OrderAmendment::class, 'new_invoice_id');
     }
 
     public function items(): HasMany

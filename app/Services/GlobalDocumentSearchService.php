@@ -429,7 +429,7 @@ class GlobalDocumentSearchService
                     if ($docPrefixType === 'ORD') {
                         $q->where('order_number', 'LIKE', $prefixPattern);
                     } elseif ($docPrefixType === 'INV' && $canSales) {
-                        $q->whereHas('salesInvoice', fn ($iq) => $iq->where('invoice_number', 'LIKE', $prefixPattern));
+                        $q->whereHas('salesInvoices', fn ($iq) => $iq->where('invoice_number', 'LIKE', $prefixPattern));
                     } elseif ($docPrefixType === 'PAY') {
                         if ($canOrderPay) {
                             $q->whereHas('payments', fn ($pq) => $pq->where('payment_number', 'LIKE', $prefixPattern));
@@ -483,7 +483,7 @@ class GlobalDocumentSearchService
                               ->orWhere('payment_transaction_id', 'LIKE', $prefixPattern);
                         }
                         if ($canSales) {
-                            $q->orWhereHas('salesInvoice', fn ($iq) => $iq->where('invoice_number', 'LIKE', $docPattern));
+                            $q->orWhereHas('salesInvoices', fn ($iq) => $iq->where('invoice_number', 'LIKE', $docPattern));
                         }
                         if ($canOrderPay) {
                             $payPattern = $hasDocPrefix ? $prefixPattern : $containsPattern;

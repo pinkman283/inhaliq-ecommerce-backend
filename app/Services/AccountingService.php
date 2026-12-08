@@ -10,6 +10,8 @@ use App\Models\GoodsReceipt;
 use App\Models\JournalEntry;
 use App\Models\JournalEntryLine;
 use App\Models\Order;
+use App\Models\OrderAmendment;
+use App\Models\OrderPayment;
 use App\Models\OrderReturn;
 use App\Models\CourierSettlement;
 use App\Models\PurchaseReturn;
@@ -407,6 +409,9 @@ class AccountingService
         $shipping = round((float) $order->shipping_amount, 2);
         $tax = round((float) $order->tax_amount, 2);
         $discount = round((float) $order->discount_amount, 2);
+        $manualDiscount = round((float) ($order->manual_discount_amount ?? 0), 2);
+        $promoDiscount = max(0.00, round($discount - $manualDiscount, 2));
+        $additionalChargesTotal = round((float) ($order->additional_charges_total ?? 0), 2);
         $storeCredit = round((float) ($order->store_credit_amount ?? 0), 2);
 
         $shippingDiscount = 0.00;
@@ -422,7 +427,10 @@ class AccountingService
         $grossShipping = round($shipping + $shippingDiscount, 2);
 
         // Determine clearing / funding account code(s)
-        $paymentAccountCode = '1120'; // Default for online COD orders: Courier COD Clearing / In-Transit Cash
+        $orderMethod = strtolower(trim((string) ($order->payment_method ?? 'cash_on_delivery')));
+        $isCodOrder = in_array($orderMethod, ['cash_on_delivery', 'cod'], true);
+        $unpaidReceivableAccount = $isCodOrder ? '1120' : '1100';
+        $paymentAccountCode = $unpaidReceivableAccount;
         $posDebitSplits = [];
 
         $mapPosMethodToAccount = function (string $m): string {
@@ -468,9 +476,32 @@ class AccountingService
 
         $revenueAccountCode = $isPos ? '4020' : '4010'; // POS Sales vs Online Sales
 
+        $onlineDebitSplits = [];
+        if (!$isPos && $totalAmount > 0) {
+            $preDeliveryAdvance = self::getNetPreDeliveryOrderAdvanceBalance($order);
+            if ($preDeliveryAdvance > 0.001) {
+                $advanceApplied = min($totalAmount, $preDeliveryAdvance);
+                $remainder = round(max(0.00, $totalAmount - $advanceApplied), 2);
+                if ($advanceApplied > 0) {
+                    $onlineDebitSplits[] = [
+                        'account_code' => '2020',
+                        'amount' => $advanceApplied,
+                        'memo' => "Settle customer advance for Order #{$order->order_number}",
+                    ];
+                }
+                if ($remainder > 0) {
+                    $onlineDebitSplits[] = [
+                        'account_code' => $unpaidReceivableAccount,
+                        'amount' => $remainder,
+                        'memo' => "Order #{$order->order_number} remaining settlement/receivable",
+                    ];
+                }
+            }
+        }
+
         $lines = [];
 
-        // 1. Debit Cash/Bank/MFS or A/R for amount paid/owed
+        // 1. Debit Cash/Bank/MFS, 2020 Advance, or Clearing/AR for amount paid/owed
         if ($totalAmount > 0) {
             if (!empty($posDebitSplits)) {
                 foreach ($posDebitSplits as $acctCode => $splitAmt) {
@@ -482,6 +513,15 @@ class AccountingService
                             'memo' => "Order #{$order->order_number} split tender ({$acctCode})",
                         ];
                     }
+                }
+            } elseif (!empty($onlineDebitSplits)) {
+                foreach ($onlineDebitSplits as $split) {
+                    $lines[] = [
+                        'account_code' => $split['account_code'],
+                        'debit' => $split['amount'],
+                        'credit' => 0.00,
+                        'memo' => $split['memo'],
+                    ];
                 }
             } else {
                 $lines[] = [
@@ -504,12 +544,22 @@ class AccountingService
         }
 
         // 3. Debit Discount (Account 4090: Sales Discounts & Promotions)
-        if ($totalDiscountAmount > 0) {
+        // Separates promotional discounts vs manual price/order discounts cleanly on distinct memo lines
+        $promoWithShipping = round($promoDiscount + $shippingDiscount, 2);
+        if ($promoWithShipping > 0) {
             $lines[] = [
                 'account_code' => '4090', // Sales Discounts & Promotions
-                'debit' => $totalDiscountAmount,
+                'debit' => $promoWithShipping,
                 'credit' => 0.00,
                 'memo' => "Promotional discount on Order #{$order->order_number}" . ($shippingDiscount > 0 ? " (includes ৳{$shippingDiscount} free shipping)" : ""),
+            ];
+        }
+        if ($manualDiscount > 0) {
+            $lines[] = [
+                'account_code' => '4090', // Sales Discounts & Promotions
+                'debit' => $manualDiscount,
+                'credit' => 0.00,
+                'memo' => "Manual item/order discount on Order #{$order->order_number}",
             ];
         }
 
@@ -521,6 +571,53 @@ class AccountingService
                 'credit' => $subtotal,
                 'memo' => "Product revenue for Order #{$order->order_number}",
             ];
+        }
+
+        // 4b. Credit Additional Order Charges / Surcharges mapped by COA category (4010/4020, 4030, 4035, or historical 4040)
+        if ($additionalChargesTotal > 0) {
+            $chargesByAccount = [];
+            $chargesList = is_array($order->additional_charges) ? $order->additional_charges : [];
+            foreach ($chargesList as $chg) {
+                $amt = round((float) ($chg['amount'] ?? 0), 2);
+                if ($amt <= 0) {
+                    continue;
+                }
+                $cat = strtolower(trim((string) ($chg['charge_type'] ?? 'other_income')));
+                $acct = (string) ($chg['account_code'] ?? '');
+                if ($cat === 'service_addon') {
+                    $acct = $isPos ? '4020' : '4010';
+                } elseif ($cat === 'shipping_surcharge') {
+                    $acct = '4030';
+                } elseif ($cat === 'other_income') {
+                    $acct = '4035';
+                } elseif (!in_array($acct, ['4010', '4020', '4030', '4035', '4040'], true)) {
+                    $acct = '4035';
+                }
+                $chargesByAccount[$acct] = round(($chargesByAccount[$acct] ?? 0.00) + $amt, 2);
+            }
+
+            if (empty($chargesByAccount)) {
+                $chargesByAccount['4035'] = $additionalChargesTotal;
+            }
+
+            foreach ($chargesByAccount as $acctCode => $chgAmt) {
+                if ($chgAmt <= 0) {
+                    continue;
+                }
+                $acctStr = (string) $acctCode;
+                $memoLabel = match ($acctStr) {
+                    '4030' => "Additional shipping/delivery surcharge for Order #{$order->order_number}",
+                    '4010', '4020' => "Additional service/product add-on charge for Order #{$order->order_number}",
+                    '4035' => "Additional handling/surcharge income for Order #{$order->order_number}",
+                    default => "Additional non-operating order charge for Order #{$order->order_number}",
+                };
+                $lines[] = [
+                    'account_code' => $acctStr,
+                    'debit' => 0.00,
+                    'credit' => $chgAmt,
+                    'memo' => $memoLabel,
+                ];
+            }
         }
 
         // 5. Credit Shipping Income (Gross shipping revenue before free shipping promo)
@@ -1641,13 +1738,17 @@ class AccountingService
         }
 
         $order = $return->order;
+        $return->loadMissing('items.orderItem');
         $refundAmount = round((float) $return->refund_amount, 2);
         $collectedByCourier = round((float) ($return->amount_collected_courier ?? 0), 2);
         $lines = [];
 
         if ($refundAmount > 0) {
             // Case 1: Cash/credit refund paid to customer (Customer Return of paid order)
-            $vatReversal = $order ? self::resolveReversibleVatAmount($order, $refundAmount) : 0.00;
+            $vatReversal = $order ? self::resolveReversibleVatAmount($order, $refundAmount, [
+                'category' => 'return_refund',
+                'order_return' => $return,
+            ]) : 0.00;
             $contraRevenue = round(max(0.00, $refundAmount - $vatReversal), 2);
 
             if ($contraRevenue > 0) {
@@ -1695,7 +1796,10 @@ class AccountingService
             $orderTotal = round((float) ($return->order_total_snapshot ?: ($order?->total_amount ?? ($productSubtotal + $shippingCharge))), 2);
 
             $arToClear = max(0.00, round($orderTotal - $collectedByCourier, 2));
-            $vatReversal = ($order && $arToClear > 0) ? self::resolveReversibleVatAmount($order, $arToClear) : 0.00;
+            $vatReversal = ($order && $arToClear > 0) ? self::resolveReversibleVatAmount($order, $arToClear, [
+                'category' => 'return_refund',
+                'order_return' => $return,
+            ]) : 0.00;
             $afterVat = max(0.00, round($arToClear - $vatReversal, 2));
 
             $shippingChargeReverse = ($collectedByCourier <= 0 && $shippingCharge > 0) ? min($shippingCharge, $afterVat) : 0.00;
@@ -1881,10 +1985,15 @@ class AccountingService
                 ->where('status', 'issued')
                 ->pluck('id')
                 ->all();
+            $linkedAdjJeIds = \App\Models\RefundAdjustment::where('order_id', $order->id)
+                ->where('status', 'issued')
+                ->whereNotNull('journal_entry_id')
+                ->pluck('journal_entry_id')
+                ->all();
             $priorAdjustments = JournalEntry::with('lines.account')
                 ->where('status', 'posted')
                 ->where('is_reversed', false)
-                ->where(function ($q) use ($order, $returnIds, $adjustmentIds) {
+                ->where(function ($q) use ($order, $returnIds, $adjustmentIds, $linkedAdjJeIds) {
                     $q->where(function ($sub) use ($order, $returnIds) {
                         $sub->where('reference_type', 'OrderRefund')
                             ->whereIn('reference_id', !empty($returnIds) ? array_merge([$order->id], $returnIds) : [$order->id]);
@@ -1900,6 +2009,9 @@ class AccountingService
                             $sub->where('reference_type', 'RefundAdjustment')
                                 ->whereIn('reference_id', $adjustmentIds);
                         });
+                    }
+                    if (!empty($linkedAdjJeIds)) {
+                        $q->orWhereIn('id', $linkedAdjJeIds);
                     }
                 })
                 ->lockForUpdate()
@@ -1945,8 +2057,10 @@ class AccountingService
                     }
                 }
 
-                // Compute un-reversed commercial credits from Sale JE (Revenue 4010/4020, Shipping 4030, Tax 2030)
+                // Compute un-reversed commercial credits from Sale JE (Revenue 4010/4020, Operating Surcharges 4035, Legacy Extra 4040, Shipping 4030, Tax 2030)
                 $origRevCredits = 0.00;
+                $origHandlingCredits = 0.00;
+                $origExtraCredits = 0.00;
                 $origShipCredits = 0.00;
                 $origVatCredits = 0.00;
                 $origDiscountDebits = 0.00;
@@ -1963,6 +2077,10 @@ class AccountingService
                     if (in_array($code, ['4010', '4020'], true) && $cred > 0) {
                         $origRevCredits = round($origRevCredits + $cred, 2);
                         $revAccountCode = $code;
+                    } elseif ($code === '4035' && $cred > 0) {
+                        $origHandlingCredits = round($origHandlingCredits + $cred, 2);
+                    } elseif ($code === '4040' && $cred > 0) {
+                        $origExtraCredits = round($origExtraCredits + $cred, 2);
                     } elseif ($code === '4030' && $cred > 0) {
                         $origShipCredits = round($origShipCredits + $cred, 2);
                     } elseif ($code === '2030' && $cred > 0) {
@@ -1977,17 +2095,27 @@ class AccountingService
                     }
                 }
 
-                // Subtract prior return/refund contra-revenue (4095) against revenue (net of discount)
+                // Subtract prior return/refund contra-revenue (4095) against revenue (net of discount), then 4035, then 4030, then legacy 4040
                 $netRevCap = max(0.00, round($origRevCredits - $origDiscountDebits, 2));
                 $contraUsed = min($alreadyRevContra, $netRevCap);
                 $remRev = max(0.00, round($origRevCredits - $contraUsed, 2));
-                $overflowContra = max(0.00, round($alreadyRevContra - $contraUsed, 2));
-                $remShip = max(0.00, round($origShipCredits - $alreadyRevShipping - $overflowContra, 2));
+                $overflowAfterRev = max(0.00, round($alreadyRevContra - $contraUsed, 2));
+
+                $handlingUsed = min($overflowAfterRev, $origHandlingCredits);
+                $remHandling = max(0.00, round($origHandlingCredits - $handlingUsed, 2));
+                $overflowAfterHandling = max(0.00, round($overflowAfterRev - $handlingUsed, 2));
+
+                $shipCap = max(0.00, round($origShipCredits - $alreadyRevShipping, 2));
+                $shipContraUsed = min($overflowAfterHandling, $shipCap);
+                $remShip = max(0.00, round($shipCap - $shipContraUsed, 2));
+                $overflowAfterShip = max(0.00, round($overflowAfterHandling - $shipContraUsed, 2));
+
+                $remExtra = max(0.00, round($origExtraCredits - $overflowAfterShip, 2));
                 $remVat = max(0.00, round($origVatCredits - $alreadyRevVat, 2));
 
                 // Scale discount reversal proportionally if any revenue remains, else zero if fully returned
-                $origGrossCommercial = round($origRevCredits + $origShipCredits + $origVatCredits, 2);
-                $remGrossCommercial = round($remRev + $remShip + $remVat, 2);
+                $origGrossCommercial = round($origRevCredits + $origHandlingCredits + $origExtraCredits + $origShipCredits + $origVatCredits, 2);
+                $remGrossCommercial = round($remRev + $remHandling + $remExtra + $remShip + $remVat, 2);
                 $remDiscount = ($origGrossCommercial > 0 && $remGrossCommercial > 0 && $origDiscountDebits > 0)
                     ? min($origDiscountDebits, round($origDiscountDebits * ($remGrossCommercial / $origGrossCommercial), 2))
                     : 0.00;
@@ -1996,6 +2124,12 @@ class AccountingService
 
                 if ($remRev > 0) {
                     $lines[] = ['account_code' => $revAccountCode, 'debit' => $remRev, 'credit' => 0.00, 'memo' => "Net revenue reversal on cancellation of Order #{$order->order_number}"];
+                }
+                if ($remHandling > 0) {
+                    $lines[] = ['account_code' => '4035', 'debit' => $remHandling, 'credit' => 0.00, 'memo' => "Additional handling/surcharge reversal on cancellation of Order #{$order->order_number}"];
+                }
+                if ($remExtra > 0) {
+                    $lines[] = ['account_code' => '4040', 'debit' => $remExtra, 'credit' => 0.00, 'memo' => "Additional charges reversal on cancellation of Order #{$order->order_number}"];
                 }
                 if ($remShip > 0) {
                     $lines[] = ['account_code' => '4030', 'debit' => $remShip, 'credit' => 0.00, 'memo' => "Net shipping reversal on cancellation of Order #{$order->order_number}"];
@@ -2177,7 +2311,9 @@ class AccountingService
 
         $resolvedIdemKey = $idempotencyKey ?? ($refundPayment ? "OREF-PAY-{$refundPayment->id}" : null);
 
-        $vatReversal = self::resolveReversibleVatAmount($order, $refundAmount);
+        $vatReversal = self::resolveReversibleVatAmount($order, $refundAmount, [
+            'category' => 'direct_refund',
+        ]);
         $contraRevenue = round(max(0.00, $refundAmount - $vatReversal), 2);
 
         $lines = [];
@@ -2319,6 +2455,7 @@ class AccountingService
         }
 
         $order = $adjustment->order;
+        $adjustment->loadMissing(['items.orderItem', 'orderReturn.items.orderItem']);
         $lines = [];
 
         $hasActiveSaleJe = $order && JournalEntry::where('reference_type', 'Order')
@@ -2329,7 +2466,12 @@ class AccountingService
         $effectiveRestoredCredit = ($restoredCredit > 0 && $hasActiveSaleJe) ? $restoredCredit : 0.00;
         $totalContraTarget = round($amount + $effectiveRestoredCredit, 2);
 
-        $vatReversal = $order ? self::resolveReversibleVatAmount($order, $totalContraTarget) : 0.00;
+        $vatReversal = $order ? self::resolveReversibleVatAmount($order, $totalContraTarget, [
+            'category' => (string) $adjustment->category,
+            'adjustment_id' => $adjustment->id,
+            'adjustment_items' => $adjustment->items,
+            'order_return' => $adjustment->orderReturn,
+        ]) : 0.00;
         $afterVat = round(max(0.00, $totalContraTarget - $vatReversal), 2);
 
         if ($adjustment->category === 'shipping_adjustment' && $order && (float) $order->shipping_amount > 0) {
@@ -2461,7 +2603,13 @@ class AccountingService
         if ($saleEntry) {
             foreach ($saleEntry->lines as $line) {
                 $code = $line->account?->account_code;
-                if ((float) $line->debit > 0 && in_array($code, ['2020', '1120', '1100', '1010', '1020', '1030'], true)) {
+                if ((float) $line->debit > 0 && in_array($code, ['1120', '1100'], true)) {
+                    return $code;
+                }
+            }
+            foreach ($saleEntry->lines as $line) {
+                $code = $line->account?->account_code;
+                if ((float) $line->debit > 0 && in_array($code, ['2020', '1010', '1020', '1030'], true)) {
                     return $code;
                 }
             }
@@ -2486,10 +2634,11 @@ class AccountingService
     }
 
     /**
-     * Compute proportionate reversible VAT (Account 2030) for a refund/RTO adjustment,
-     * strictly capped at the unreversed output VAT actually posted by the Order's Sale JE.
+     * Compute reversible output VAT (Account 2030) based on the actual taxable amounts being refunded/reversed,
+     * handling mixed taxable/non-taxable items, discounts, taxable/non-taxable additional charges, shipping waivers,
+     * sequential partial refunds, and full returns/cancellations without ever exceeding originally posted VAT.
      */
-    public static function resolveReversibleVatAmount(Order $order, float $adjustmentAmount): float
+    public static function resolveReversibleVatAmount(Order $order, float $adjustmentAmount, array $context = []): float
     {
         $orderTax = round((float) ($order->tax_amount ?? 0), 2);
         $orderTotal = round((float) ($order->total_amount ?? 0), 2);
@@ -2524,21 +2673,39 @@ class AccountingService
         }
 
         $returnIds = OrderReturn::where('order_id', $order->id)->pluck('id')->all();
+        $adjustmentIds = \App\Models\RefundAdjustment::where('order_id', $order->id)
+            ->where('status', 'issued')
+            ->pluck('id')
+            ->all();
+        $linkedAdjJeIds = \App\Models\RefundAdjustment::where('order_id', $order->id)
+            ->where('status', 'issued')
+            ->whereNotNull('journal_entry_id')
+            ->pluck('journal_entry_id')
+            ->all();
 
         $alreadyReversedVat = (float) JournalEntryLine::where('chart_of_account_id', $vatCoaId)
-            ->whereHas('journalEntry', function ($q) use ($order, $returnIds) {
+            ->whereHas('journalEntry', function ($q) use ($order, $returnIds, $adjustmentIds, $linkedAdjJeIds) {
                 $q->where('status', 'posted')
                     ->where('is_reversed', false)
-                    ->where(function ($refQ) use ($order, $returnIds) {
+                    ->where(function ($refQ) use ($order, $returnIds, $adjustmentIds, $linkedAdjJeIds) {
                         $refQ->where(function ($sub) use ($order) {
                             $sub->whereIn('reference_type', ['OrderRefund', 'OrderCancellation'])
                                 ->where('reference_id', $order->id);
                         });
                         if (!empty($returnIds)) {
                             $refQ->orWhere(function ($sub) use ($returnIds) {
-                                $sub->where('reference_type', 'OrderReturn')
+                                $sub->whereIn('reference_type', ['OrderReturn', 'OrderRefund'])
                                     ->whereIn('reference_id', $returnIds);
                             });
+                        }
+                        if (!empty($adjustmentIds)) {
+                            $refQ->orWhere(function ($sub) use ($adjustmentIds) {
+                                $sub->where('reference_type', 'RefundAdjustment')
+                                    ->whereIn('reference_id', $adjustmentIds);
+                            });
+                        }
+                        if (!empty($linkedAdjJeIds)) {
+                            $refQ->orWhereIn('id', $linkedAdjJeIds);
                         }
                     });
             })
@@ -2549,13 +2716,200 @@ class AccountingService
             return 0.00;
         }
 
-        // If this adjustment settles the full remaining refundable order value, drain exact remaining VAT
-        if ((float) ($order->amount_refunded ?? 0) >= ($orderTotal - 0.01) || $adjustmentAmount >= ($orderTotal - 0.01)) {
+        $category = strtolower(trim((string) ($context['category'] ?? '')));
+        $effectiveTargetAmount = $adjustmentAmount;
+
+        // Shipping (Account 4030) carries 0% VAT; only any overflow exceeding un-reversed shipping reverses VAT.
+        if ($category === 'shipping_adjustment') {
+            $shippingTotal = round((float) ($order->shipping_amount ?? 0), 2);
+            $priorShippingDebited = 0.00;
+            if (!empty($linkedAdjJeIds)) {
+                $priorShippingDebited = (float) JournalEntryLine::whereIn('journal_entry_id', $linkedAdjJeIds)
+                    ->whereHas('journalEntry', fn ($q) => $q->where('status', 'posted')->where('is_reversed', false))
+                    ->whereHas('account', fn ($q) => $q->where('account_code', '4030'))
+                    ->sum('debit');
+            }
+            $remainingShipping = max(0.00, round($shippingTotal - $priorShippingDebited, 2));
+            $effectiveTargetAmount = max(0.00, round($adjustmentAmount - $remainingShipping, 2));
+            if ($effectiveTargetAmount <= 0.00) {
+                return 0.00;
+            }
+        }
+
+        // Build exact taxable vs non-taxable structure across items and additional charges
+        $order->loadMissing('items');
+        $sumItemTaxes = 0.00;
+        $sumItemPreTax = 0.00;
+        foreach ($order->items as $oi) {
+            $preTax = max(0.00, round((float) $oi->total_price - (float) $oi->discount_amount, 2));
+            $itemTax = round((float) ($oi->tax_amount ?? 0.00), 2);
+            $sumItemTaxes = round($sumItemTaxes + $itemTax, 2);
+            $sumItemPreTax = round($sumItemPreTax + $preTax, 2);
+        }
+
+        $chargesList = is_array($order->additional_charges) ? $order->additional_charges : [];
+        $taxableChargesNet = 0.00;
+        $nonTaxableChargesGross = 0.00;
+        foreach ($chargesList as $chg) {
+            $amt = round((float) ($chg['amount'] ?? 0), 2);
+            if ($amt <= 0) {
+                continue;
+            }
+            if (!empty($chg['is_taxable'])) {
+                $taxableChargesNet = round($taxableChargesNet + $amt, 2);
+            } else {
+                $nonTaxableChargesGross = round($nonTaxableChargesGross + $amt, 2);
+            }
+        }
+        if (empty($chargesList) && (float) ($order->additional_charges_total ?? 0) > 0) {
+            $nonTaxableChargesGross = round((float) $order->additional_charges_total, 2);
+        }
+
+        $isLegacyUnitemized = ($sumItemTaxes <= 0.001 && $taxableChargesNet <= 0.001);
+        $vatResidual = max(0.00, round($originalVatPosted - $sumItemTaxes, 2));
+        $chargesVat = $taxableChargesNet > 0 ? $vatResidual : 0.00;
+
+        $itemTaxMap = [];
+        $taxableItemsGross = 0.00;
+        $nonTaxableItemsGross = 0.00;
+        $taxableItemIds = [];
+
+        foreach ($order->items as $oi) {
+            $preTax = max(0.00, round((float) $oi->total_price - (float) $oi->discount_amount, 2));
+            $itemTax = round((float) ($oi->tax_amount ?? 0.00), 2);
+            $qty = max(1, (int) $oi->quantity);
+
+            if ($isLegacyUnitemized) {
+                $lineVat = $sumItemPreTax > 0 ? round($originalVatPosted * ($preTax / $sumItemPreTax), 2) : 0.00;
+                $isTaxable = $lineVat > 0.00;
+            } else {
+                $isTaxable = $itemTax > 0.00;
+                $lineVat = $itemTax;
+            }
+
+            if ($isTaxable) {
+                $taxableItemIds[] = $oi->id;
+            } else {
+                $nonTaxableItemsGross = round($nonTaxableItemsGross + $preTax, 2);
+            }
+
+            $itemTaxMap[$oi->id] = [
+                'qty' => $qty,
+                'pre_tax' => $preTax,
+                'vat' => $lineVat,
+                'gross' => round($preTax + $lineVat, 2),
+                'is_taxable' => $isTaxable,
+            ];
+        }
+
+        // Reconcile any minor penny rounding residual on taxable items when there are no taxable charges
+        if (!empty($taxableItemIds)) {
+            $allocatedItemsVat = array_sum(array_map(fn ($id) => $itemTaxMap[$id]['vat'], $taxableItemIds));
+            $targetItemsVat = $isLegacyUnitemized ? $originalVatPosted : ($taxableChargesNet <= 0 ? $originalVatPosted : $sumItemTaxes);
+            $pennyDiff = round($targetItemsVat - $allocatedItemsVat, 2);
+            if (abs($pennyDiff) > 0.001 && abs($pennyDiff) <= 0.10) {
+                $lastId = end($taxableItemIds);
+                $itemTaxMap[$lastId]['vat'] = max(0.00, round($itemTaxMap[$lastId]['vat'] + $pennyDiff, 2));
+                $itemTaxMap[$lastId]['gross'] = round($itemTaxMap[$lastId]['pre_tax'] + $itemTaxMap[$lastId]['vat'], 2);
+            }
+            foreach ($taxableItemIds as $id) {
+                $taxableItemsGross = round($taxableItemsGross + $itemTaxMap[$id]['gross'], 2);
+            }
+        } elseif ($sumItemPreTax <= 0.001 && $taxableChargesNet <= 0.001) {
+            // Item-less synthetic order fallback
+            $fallbackNet = max(0.00, round((float) $order->subtotal - (float) $order->discount_amount, 2));
+            $taxableItemsGross = round($fallbackNet + $originalVatPosted, 2);
+        }
+
+        $taxablePoolGross = round($taxableItemsGross + ($taxableChargesNet > 0 ? ($taxableChargesNet + $chargesVat) : 0.00), 2);
+        $merchAndChargesPool = round($taxablePoolGross + $nonTaxableItemsGross + $nonTaxableChargesGross, 2);
+
+        // 1. Item-specified RefundAdjustment lines
+        $adjItems = $context['adjustment_items'] ?? collect();
+        if ($adjItems instanceof \Illuminate\Support\Collection ? $adjItems->isNotEmpty() : !empty($adjItems)) {
+            $targetGross = 0.00;
+            $targetVat = 0.00;
+            $matchedAnyItem = false;
+
+            foreach ($adjItems as $adjItem) {
+                $oiId = $adjItem->order_item_id ?? ($adjItem['order_item_id'] ?? null);
+                $meta = $oiId ? ($itemTaxMap[$oiId] ?? null) : null;
+                if (!$meta) {
+                    continue;
+                }
+                $matchedAnyItem = true;
+                $rowAmt = round((float) ($adjItem->amount ?? ($adjItem['amount'] ?? 0)), 2);
+                $rowQty = (int) ($adjItem->quantity ?? ($adjItem['quantity'] ?? 0));
+                $rowGross = $rowAmt > 0
+                    ? $rowAmt
+                    : ($rowQty > 0 ? round($meta['gross'] * min(1.0, $rowQty / $meta['qty']), 2) : $meta['gross']);
+                $rowVat = (!$meta['is_taxable'] || $meta['gross'] <= 0)
+                    ? 0.00
+                    : round($meta['vat'] * min(1.0, $rowGross / $meta['gross']), 2);
+
+                $targetGross = round($targetGross + $rowGross, 2);
+                $targetVat = round($targetVat + $rowVat, 2);
+            }
+
+            if ($matchedAnyItem && $targetGross > 0) {
+                if ($targetVat <= 0.00) {
+                    return 0.00;
+                }
+                $vat = round($targetVat * min(1.0, $effectiveTargetAmount / $targetGross), 2);
+                return min($remainingVat, max(0.00, $vat));
+            }
+        }
+
+        // 2. OrderReturn item-level tax pool calculation
+        $orderReturn = $context['order_return'] ?? null;
+        if ($orderReturn && $orderReturn->items && $orderReturn->items->isNotEmpty()) {
+            $retGrossPool = 0.00;
+            $retVatPool = 0.00;
+            $matchedReturnItem = false;
+
+            foreach ($orderReturn->items as $retItem) {
+                $meta = $retItem->order_item_id ? ($itemTaxMap[$retItem->order_item_id] ?? null) : null;
+                if (!$meta) {
+                    continue;
+                }
+                $matchedReturnItem = true;
+                $qtyRatio = min(1.0, max(0.0, (float) $retItem->quantity_returned / $meta['qty']));
+                $retGrossPool = round($retGrossPool + ($meta['gross'] * $qtyRatio), 2);
+                if ($meta['is_taxable']) {
+                    $retVatPool = round($retVatPool + ($meta['vat'] * $qtyRatio), 2);
+                }
+            }
+
+            if ($matchedReturnItem && $retGrossPool > 0) {
+                // Full-order RTO clears all remaining VAT (including taxable charges)
+                if (
+                    $orderReturn->return_type === 'rto'
+                    && $merchAndChargesPool > 0
+                    && $effectiveTargetAmount >= ($merchAndChargesPool - 0.01)
+                ) {
+                    return $remainingVat;
+                }
+                if ($retVatPool <= 0.00) {
+                    return 0.00;
+                }
+                $vat = round($retVatPool * min(1.0, $effectiveTargetAmount / $retGrossPool), 2);
+                return min($remainingVat, max(0.00, $vat));
+            }
+        }
+
+        // 3. Full refundable settlement drain (only when non-shipping refund reaches full order value)
+        $alreadyRefunded = round((float) ($order->amount_refunded ?? 0), 2);
+        if (
+            ($category !== 'shipping_adjustment' && $alreadyRefunded >= ($orderTotal - 0.01))
+            || $effectiveTargetAmount >= ($orderTotal - 0.01)
+        ) {
             return $remainingVat;
         }
 
-        $proportional = round($originalVatPosted * ($adjustmentAmount / $orderTotal), 2);
-        return min($remainingVat, max(0.00, $proportional));
+        // 4. Order-level partial refund across merchandise + charges gross pool (excluding 0% shipping)
+        $denominator = $merchAndChargesPool > 0 ? $merchAndChargesPool : $orderTotal;
+        $vat = round($originalVatPosted * min(1.0, $effectiveTargetAmount / $denominator), 2);
+        return min($remainingVat, max(0.00, $vat));
     }
 
     /**
@@ -3055,6 +3409,7 @@ class AccountingService
             '4010' => ['account_name' => 'Online Sales Revenue', 'account_type' => 'revenue', 'is_system' => true],
             '4020' => ['account_name' => 'POS & In-Store Sales Revenue', 'account_type' => 'revenue', 'is_system' => true],
             '4030' => ['account_name' => 'Shipping & Delivery Income', 'account_type' => 'revenue', 'is_system' => true],
+            '4035' => ['account_name' => 'Order Handling & Surcharge Income', 'account_type' => 'revenue', 'is_system' => true],
             '4040' => ['account_name' => 'Other Income & Bank Interest', 'account_type' => 'revenue', 'is_system' => true],
             '4090' => ['account_name' => 'Sales Discounts & Promotions', 'account_type' => 'revenue', 'is_system' => true],
             '4095' => ['account_name' => 'Sales Returns & Refunds', 'account_type' => 'revenue', 'is_system' => true],
@@ -3114,6 +3469,127 @@ class AccountingService
                 'is_active' => true,
             ]
         );
+    }
+
+    /**
+     * Compute net unearned advance sitting in GL 2020 specifically from pre-delivery payments on `$order`
+     * (excluding checkout store_credit_amount which has its own line in postOrderSale), minus any settled
+     * amendment overpayments (`provider = 'amendment_overpayment'`).
+     */
+    public static function getNetPreDeliveryOrderAdvanceBalance(Order $order): float
+    {
+        $advCoaId = ChartOfAccount::where('account_code', '2020')->value('id');
+        if (!$advCoaId) {
+            return 0.00;
+        }
+
+        $opayIds = $order->payments()
+            ->where('status', 'completed')
+            ->whereIn('type', ['collection', 'partial_payment', 'full_payment', 'advance'])
+            ->pluck('id')
+            ->all();
+
+        $cpayIds = $order->customerPayments()->pluck('id')->all();
+
+        if (empty($opayIds) && empty($cpayIds)) {
+            return 0.00;
+        }
+
+        $grossAdvanceCredited = (float) JournalEntryLine::where('chart_of_account_id', $advCoaId)
+            ->whereHas('journalEntry', function ($q) use ($opayIds, $cpayIds) {
+                $q->where('status', 'posted')
+                    ->where('is_reversed', false)
+                    ->where(function ($sub) use ($opayIds, $cpayIds) {
+                        if (!empty($opayIds)) {
+                            $sub->orWhere(fn ($s) => $s->where('reference_type', 'OrderPayment')->whereIn('reference_id', $opayIds));
+                        }
+                        if (!empty($cpayIds)) {
+                            $sub->orWhere(fn ($s) => $s->where('reference_type', 'CustomerPayment')->whereIn('reference_id', $cpayIds));
+                        }
+                    });
+            })
+            ->selectRaw('COALESCE(SUM(credit - debit), 0) as net')
+            ->value('net');
+
+        $amendmentSettled = (float) $order->amendment_overpayment_settled_amount;
+
+        return max(0.00, round($grossAdvanceCredited - $amendmentSettled, 2));
+    }
+
+    /**
+     * Post balanced GL entry when a pre-delivery downward OrderAmendment creates an overpayment
+     * that is settled via monetary refund (`cash_refund`) or wallet conversion (`store_credit`).
+     *
+     * Note: Sale revenue (4010/2030/4095) is NOT touched pre-delivery because revenue has not been recognized yet.
+     */
+    public static function postAmendmentOverpaymentSettlement(
+        OrderAmendment $amendment,
+        Order $order,
+        OrderPayment $refundPayment,
+        string $handlingMode,
+        float $amount,
+        string $channel = 'cash',
+        ?User $actor = null
+    ): ?JournalEntry {
+        $amount = round($amount, 2);
+        if ($amount <= 0) {
+            return null;
+        }
+
+        $idemKey = "AMD-OVP-{$amendment->id}";
+        $existing = JournalEntry::where('idempotency_key', $idemKey)->with('lines.account')->first();
+        if ($existing) {
+            return $existing;
+        }
+
+        $lines = [];
+        if ($handlingMode === 'store_credit') {
+            $lines[] = [
+                'account_code' => '2020',
+                'debit' => $amount,
+                'credit' => 0.00,
+                'memo' => "Release unearned order advance on {$amendment->amendment_number} (Order #{$order->order_number})",
+            ];
+            $lines[] = [
+                'account_code' => '2020',
+                'debit' => 0.00,
+                'credit' => $amount,
+                'memo' => "Transfer amendment overpayment to Store Credit wallet ({$amendment->amendment_number}, {$refundPayment->payment_number})",
+            ];
+        } else {
+            $ch = strtolower(trim($channel));
+            $creditCode = '1010';
+            if (in_array($ch, ['bkash', 'nagad', 'rocket', 'upay', 'mfs'], true)) {
+                $creditCode = '1030';
+            } elseif (in_array($ch, ['bank', 'bank_transfer', 'card', 'sslcommerz'], true)) {
+                $creditCode = '1020';
+            }
+
+            $lines[] = [
+                'account_code' => '2020',
+                'debit' => $amount,
+                'credit' => 0.00,
+                'memo' => "Refund unearned pre-delivery advance on {$amendment->amendment_number} (Order #{$order->order_number})",
+            ];
+            $lines[] = [
+                'account_code' => $creditCode,
+                'debit' => 0.00,
+                'credit' => $amount,
+                'memo' => "Overpayment payout via {$ch} ({$refundPayment->payment_number}) for {$amendment->amendment_number}",
+            ];
+        }
+
+        return self::postJournalEntry([
+            'entry_date' => now()->toDateString(),
+            'reference_type' => 'OrderAmendment',
+            'reference_id' => $amendment->id,
+            'reference_number' => $amendment->amendment_number,
+            'narration' => "Pre-delivery amendment overpayment settlement ({$handlingMode}, ৳{$amount}) for {$amendment->amendment_number} on Order #{$order->order_number}",
+            'created_by_user_id' => $actor?->id,
+            'idempotency_key' => $idemKey,
+            'source_module' => 'ORDER_AMENDMENT',
+            'status' => 'posted',
+        ], $lines);
     }
 }
 

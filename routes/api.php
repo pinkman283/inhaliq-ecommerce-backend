@@ -32,6 +32,7 @@ use App\Http\Controllers\Api\AdminNavigationController;
 use App\Http\Controllers\Api\AdminNotificationController;
 use App\Http\Controllers\Api\AdminOnlineStoreController;
 use App\Http\Controllers\Api\AdminOrderController;
+use App\Http\Controllers\Api\AdminOrderAmendmentController;
 use App\Http\Controllers\Api\AdminPosController;
 use App\Http\Controllers\Api\AdminPosRegisterController;
 use App\Http\Controllers\Api\AdminProductController;
@@ -378,6 +379,10 @@ Route::middleware(['auth:sanctum', 'ability:admin:access', 'admin'])->prefix('ad
     Route::patch('/orders/{id}/status', [AdminOrderController::class, 'updateStatus']);
     Route::post('/orders/{id}/payments', [AdminOrderController::class, 'recordPayment']);
     Route::post('/orders/{id}/refund', [AdminOrderController::class, 'refund'])->middleware('sliding-throttle:sensitive-admin-action');
+    Route::get('/orders/{id}/amendments', [AdminOrderAmendmentController::class, 'index']);
+    Route::post('/orders/{id}/amendments/preview', [AdminOrderAmendmentController::class, 'preview']);
+    Route::post('/orders/{id}/amendments', [AdminOrderAmendmentController::class, 'store'])->middleware('sliding-throttle:sensitive-admin-action');
+    Route::post('/orders/{id}/amendments/collect', [AdminOrderAmendmentController::class, 'collectSupplementalPayment'])->middleware('sliding-throttle:sensitive-admin-action');
 
     // Courier Logistics & Consignment Management
     Route::get('/orders/{id}/timeline', [AdminOrderController::class, 'getTimeline']);

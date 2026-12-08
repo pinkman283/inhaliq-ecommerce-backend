@@ -479,4 +479,400 @@ class InventoryCostingService
             AccountingService::postInventoryAdjustmentMovement($replMov, null, now()->toDateString(), $actorId);
         }
     }
+
+    /**
+     * Resolve documented unit cost from variant or parent product (null if uncosted).
+     */
+    public static function resolveDocumentedUnitCost(Product $product, ?ProductVariant $variant): ?float
+    {
+        if ($variant && $variant->cost_price !== null && (float) $variant->cost_price >= 0) {
+            return (float) $variant->cost_price;
+        }
+        if ($product->cost_price !== null && (float) $product->cost_price >= 0) {
+            return (float) $product->cost_price;
+        }
+
+        return null;
+    }
+
+    /**
+     * Apply a single signed physical stock change at variant or product level without double adjustment.
+     */
+    public static function adjustStockUnits(Product $product, ?ProductVariant $variant, int $signedDelta): void
+    {
+        if ($signedDelta === 0) {
+            return;
+        }
+
+        $absDelta = abs($signedDelta);
+        if ($variant) {
+            if ($signedDelta > 0) {
+                $variant->increment('stock_quantity', $absDelta);
+            } else {
+                $variant->decrement('stock_quantity', $absDelta);
+            }
+
+            if ($product->variants()->where('is_active', true)->exists()) {
+                $product->syncStockFromVariants();
+            } else {
+                if ($signedDelta > 0) {
+                    $product->increment('stock_quantity', $absDelta);
+                } else {
+                    $product->decrement('stock_quantity', $absDelta);
+                }
+            }
+            return;
+        }
+
+        if ($signedDelta > 0) {
+            $product->increment('stock_quantity', $absDelta);
+        } else {
+            $product->decrement('stock_quantity', $absDelta);
+        }
+    }
+
+    /**
+     * Read-only simulation of FIFO consumption cost for adding `$addQty` units of a product/variant.
+     *
+     * @return array{cogs_delta: float, unit_cost: float, available_stock: int, layers: array<int, array<string, mixed>>}
+     */
+    public static function simulateConsumeDelta(Product $product, ?ProductVariant $variant, int $addQty): array
+    {
+        $available = $variant ? (int) $variant->stock_quantity : (int) $product->stock_quantity;
+        if ($addQty <= 0) {
+            return ['cogs_delta' => 0.00, 'unit_cost' => 0.00, 'available_stock' => $available, 'layers' => []];
+        }
+
+        $remaining = $addQty;
+        $deltaCogs = 0.00;
+        $slices = [];
+
+        $layers = InventoryCostLayer::where('product_id', $product->id)
+            ->where('variant_id', $variant?->id)
+            ->where('is_depleted', false)
+            ->where('remaining_quantity', '>', 0)
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
+            ->get();
+
+        foreach ($layers as $layer) {
+            if ($remaining <= 0) {
+                break;
+            }
+            $take = min((int) $layer->remaining_quantity, $remaining);
+            $cost = round($take * (float) $layer->unit_cost, 2);
+            $deltaCogs = round($deltaCogs + $cost, 2);
+            $slices[] = [
+                'inventory_cost_layer_id' => $layer->id,
+                'quantity' => $take,
+                'unit_cost' => (float) $layer->unit_cost,
+                'total_cost' => $cost,
+            ];
+            $remaining -= $take;
+        }
+
+        if ($remaining > 0) {
+            $baseCost = self::resolveDocumentedUnitCost($product, $variant);
+            if ($baseCost !== null) {
+                $deltaCogs = round($deltaCogs + ($remaining * $baseCost), 2);
+                $slices[] = [
+                    'inventory_cost_layer_id' => null,
+                    'quantity' => $remaining,
+                    'unit_cost' => $baseCost,
+                    'total_cost' => round($remaining * $baseCost, 2),
+                ];
+            }
+        }
+
+        return [
+            'cogs_delta' => round($deltaCogs, 2),
+            'unit_cost' => $addQty > 0 ? round($deltaCogs / $addQty, 4) : 0.00,
+            'available_stock' => $available,
+            'layers' => $slices,
+        ];
+    }
+
+    /**
+     * Read-only simulation of LIFO cost-layer release when reducing an existing OrderItem by `$releaseQty`.
+     *
+     * @return array{cogs_delta: float, unit_cost: float, layers: array<int, array<string, mixed>>}
+     */
+    public static function simulateReleaseDelta(OrderItem $item, int $releaseQty, int $oldQty): array
+    {
+        if ($releaseQty <= 0 || $oldQty <= 0) {
+            return ['cogs_delta' => 0.00, 'unit_cost' => 0.00, 'layers' => []];
+        }
+
+        $releaseQty = min($releaseQty, $oldQty);
+        if ($releaseQty === $oldQty) {
+            $fullCogs = round((float) ($item->cogs_total ?? 0), 2);
+            return [
+                'cogs_delta' => -$fullCogs,
+                'unit_cost' => $releaseQty > 0 ? round($fullCogs / $releaseQty, 4) : 0.00,
+                'layers' => [],
+            ];
+        }
+
+        $itemLayers = OrderItemCostLayer::where('order_item_id', $item->id)
+            ->where('quantity_consumed', '>', 0)
+            ->orderByDesc('id')
+            ->get();
+
+        $layeredQty = (int) $itemLayers->sum('quantity_consumed');
+        $unlayeredTail = max(0, $oldQty - $layeredQty);
+
+        $remaining = $releaseQty;
+        $releasedCost = 0.00;
+        $slices = [];
+
+        $unlayeredGiveBack = min($remaining, $unlayeredTail);
+        if ($unlayeredGiveBack > 0) {
+            $product = $item->product ?: Product::find($item->product_id);
+            $variant = $item->variant_id ? ($item->variant ?: ProductVariant::find($item->variant_id)) : null;
+            $fallbackCost = ($product ? self::resolveDocumentedUnitCost($product, $variant) : null)
+                ?? (float) ($item->cogs_unit_cost ?? 0.00);
+            $cost = round($unlayeredGiveBack * $fallbackCost, 2);
+            $releasedCost = round($releasedCost + $cost, 2);
+            $slices[] = [
+                'inventory_cost_layer_id' => null,
+                'quantity' => $unlayeredGiveBack,
+                'unit_cost' => $fallbackCost,
+                'total_cost' => $cost,
+            ];
+            $remaining -= $unlayeredGiveBack;
+        }
+
+        foreach ($itemLayers as $ocl) {
+            if ($remaining <= 0) {
+                break;
+            }
+            $giveBack = min((int) $ocl->quantity_consumed, $remaining);
+            $cost = round($giveBack * (float) $ocl->unit_cost, 2);
+            $releasedCost = round($releasedCost + $cost, 2);
+            $slices[] = [
+                'inventory_cost_layer_id' => $ocl->inventory_cost_layer_id,
+                'quantity' => $giveBack,
+                'unit_cost' => (float) $ocl->unit_cost,
+                'total_cost' => $cost,
+            ];
+            $remaining -= $giveBack;
+        }
+
+        $releasedCost = min(round((float) ($item->cogs_total ?? 0), 2), round($releasedCost, 2));
+
+        return [
+            'cogs_delta' => -round($releasedCost, 2),
+            'unit_cost' => $releaseQty > 0 ? round($releasedCost / $releaseQty, 4) : 0.00,
+            'layers' => $slices,
+        ];
+    }
+
+    /**
+     * Atomically consume additional FIFO layers and decrement stock for an order amendment quantity increase or item addition.
+     *
+     * @return array{cogs_delta: float, unit_cost: float, movement: InventoryMovement}
+     */
+    public static function consumeDeltaForOrderItem(
+        Order $order,
+        OrderItem $item,
+        int $addQty,
+        string $amendmentNumber,
+        ?User $actor = null
+    ): array {
+        if ($addQty <= 0) {
+            throw new \InvalidArgumentException('Amendment consume quantity must be positive.');
+        }
+
+        $product = Product::where('id', $item->product_id)->lockForUpdate()->firstOrFail();
+        $variant = $item->variant_id
+            ? ProductVariant::where('id', $item->variant_id)->where('product_id', $product->id)->lockForUpdate()->firstOrFail()
+            : null;
+
+        $availableStock = $variant ? (int) $variant->stock_quantity : (int) $product->stock_quantity;
+        if ($availableStock < $addQty) {
+            $label = $variant ? "{$product->name} ({$variant->name})" : $product->name;
+            throw new \InvalidArgumentException(
+                "Insufficient stock for '{$label}'. Available: {$availableStock}, requested additional: {$addQty}."
+            );
+        }
+
+        $layers = InventoryCostLayer::where('product_id', $product->id)
+            ->where('variant_id', $variant?->id)
+            ->where('is_depleted', false)
+            ->where('remaining_quantity', '>', 0)
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        $remainingQty = $addQty;
+        $deltaCogs = 0.00;
+
+        foreach ($layers as $layer) {
+            if ($remainingQty <= 0) {
+                break;
+            }
+            $take = min((int) $layer->remaining_quantity, $remainingQty);
+            $layerCost = round($take * (float) $layer->unit_cost, 2);
+            $deltaCogs = round($deltaCogs + $layerCost, 2);
+
+            $layer->remaining_quantity = (int) $layer->remaining_quantity - $take;
+            $layer->is_depleted = ((int) $layer->remaining_quantity <= 0);
+            $layer->save();
+
+            OrderItemCostLayer::create([
+                'order_item_id' => $item->id,
+                'inventory_cost_layer_id' => $layer->id,
+                'quantity_consumed' => $take,
+                'unit_cost' => $layer->unit_cost,
+                'total_cost' => $layerCost,
+            ]);
+
+            $remainingQty -= $take;
+        }
+
+        if ($remainingQty > 0) {
+            $baseCost = self::resolveDocumentedUnitCost($product, $variant);
+            if ($baseCost === null) {
+                throw new \RuntimeException(
+                    "Amendment halted for '{$product->name}' (ID: {$product->id}) with no valid FIFO cost layer or documented cost price."
+                );
+            }
+            $deltaCogs = round($deltaCogs + ($remainingQty * $baseCost), 2);
+        }
+
+        self::adjustStockUnits($product, $variant, -$addQty);
+
+        $unitCost = round($deltaCogs / $addQty, 4);
+        $movement = InventoryMovement::create([
+            'product_id' => $product->id,
+            'variant_id' => $variant?->id,
+            'movement_type' => 'amendment_consume',
+            'quantity' => -$addQty,
+            'unit_cost' => $unitCost,
+            'total_cost' => $deltaCogs,
+            'balance_after' => (int) $product->fresh()->stock_quantity,
+            'reference_type' => 'OrderAmendment',
+            'reference_id' => $amendmentNumber,
+            'user_id' => $actor?->id ?? auth()->id(),
+            'notes' => "Order #{$order->order_number} amended (+{$addQty} units) via {$amendmentNumber}",
+        ]);
+
+        return [
+            'cogs_delta' => $deltaCogs,
+            'unit_cost' => $unitCost,
+            'movement' => $movement,
+        ];
+    }
+
+    /**
+     * Atomically restore cost layers in LIFO provenance order and increment stock for an amendment quantity decrease or item removal.
+     *
+     * @return array{cogs_delta: float, unit_cost: float, movement: InventoryMovement}
+     */
+    public static function releaseDeltaForOrderItem(
+        Order $order,
+        OrderItem $item,
+        int $releaseQty,
+        int $oldQty,
+        string $amendmentNumber,
+        ?User $actor = null
+    ): array {
+        if ($releaseQty <= 0 || $releaseQty > $oldQty) {
+            throw new \InvalidArgumentException("Invalid release quantity ({$releaseQty}) for OrderItem #{$item->id} (prior qty: {$oldQty}).");
+        }
+
+        $product = Product::where('id', $item->product_id)->lockForUpdate()->firstOrFail();
+        $variant = $item->variant_id
+            ? ProductVariant::where('id', $item->variant_id)->where('product_id', $product->id)->lockForUpdate()->firstOrFail()
+            : null;
+
+        $itemLayers = OrderItemCostLayer::where('order_item_id', $item->id)
+            ->where('quantity_consumed', '>', 0)
+            ->orderByDesc('id')
+            ->lockForUpdate()
+            ->get();
+
+        $layeredQty = (int) $itemLayers->sum('quantity_consumed');
+        $unlayeredTail = max(0, $oldQty - $layeredQty);
+
+        $remainingToRelease = $releaseQty;
+        $releasedCost = 0.00;
+
+        // Unwind any unlayered tail first (reverse of fulfillOrderAndComputeCogs tail behavior)
+        $unlayeredGiveBack = min($remainingToRelease, $unlayeredTail);
+        if ($unlayeredGiveBack > 0) {
+            $fallbackCost = self::resolveDocumentedUnitCost($product, $variant) ?? (float) ($item->cogs_unit_cost ?? 0.00);
+            $releasedCost = round($releasedCost + ($unlayeredGiveBack * $fallbackCost), 2);
+            $remainingToRelease -= $unlayeredGiveBack;
+        }
+
+        // Unwind consumed FIFO layers strictly in LIFO order back into their originating layers
+        foreach ($itemLayers as $ocl) {
+            if ($remainingToRelease <= 0) {
+                break;
+            }
+            $giveBack = min((int) $ocl->quantity_consumed, $remainingToRelease);
+            $layer = InventoryCostLayer::where('id', $ocl->inventory_cost_layer_id)->lockForUpdate()->first();
+
+            if ($layer) {
+                $layer->remaining_quantity = (int) $layer->remaining_quantity + $giveBack;
+                $layer->is_depleted = ((int) $layer->remaining_quantity <= 0);
+                $layer->save();
+            } else {
+                InventoryCostLayer::create([
+                    'product_id' => $product->id,
+                    'variant_id' => $variant?->id,
+                    'unit_cost' => (float) $ocl->unit_cost,
+                    'initial_quantity' => $giveBack,
+                    'remaining_quantity' => $giveBack,
+                    'is_depleted' => false,
+                ]);
+            }
+
+            $releasedCost = round($releasedCost + ($giveBack * (float) $ocl->unit_cost), 2);
+
+            if ((int) $ocl->quantity_consumed === $giveBack) {
+                $ocl->delete();
+            } else {
+                $newConsumed = (int) $ocl->quantity_consumed - $giveBack;
+                $ocl->quantity_consumed = $newConsumed;
+                $ocl->total_cost = round($newConsumed * (float) $ocl->unit_cost, 2);
+                $ocl->save();
+            }
+
+            $remainingToRelease -= $giveBack;
+        }
+
+        $priorCogsTotal = round((float) ($item->cogs_total ?? 0), 2);
+        if ($releaseQty === $oldQty && $itemLayers->isNotEmpty()) {
+            // Ensure full item removal releases exact residual cost without penny drift
+            $releasedCost = $priorCogsTotal > 0 ? $priorCogsTotal : $releasedCost;
+        } elseif ($priorCogsTotal > 0) {
+            $releasedCost = min($priorCogsTotal, round($releasedCost, 2));
+        }
+
+        self::adjustStockUnits($product, $variant, +$releaseQty);
+
+        $unitCost = round($releasedCost / $releaseQty, 4);
+        $movement = InventoryMovement::create([
+            'product_id' => $product->id,
+            'variant_id' => $variant?->id,
+            'movement_type' => 'amendment_release',
+            'quantity' => $releaseQty,
+            'unit_cost' => $unitCost,
+            'total_cost' => round($releasedCost, 2),
+            'balance_after' => (int) $product->fresh()->stock_quantity,
+            'reference_type' => 'OrderAmendment',
+            'reference_id' => $amendmentNumber,
+            'user_id' => $actor?->id ?? auth()->id(),
+            'notes' => "Order #{$order->order_number} amended (-{$releaseQty} units LIFO restored) via {$amendmentNumber}",
+        ]);
+
+        return [
+            'cogs_delta' => -round($releasedCost, 2),
+            'unit_cost' => $unitCost,
+            'movement' => $movement,
+        ];
+    }
 }

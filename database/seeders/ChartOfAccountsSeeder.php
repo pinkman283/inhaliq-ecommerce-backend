@@ -163,6 +163,14 @@ class ChartOfAccountsSeeder extends Seeder
                 'description' => 'Shipping fees billed to customers on fulfilled orders.',
             ],
             [
+                'account_code' => '4035',
+                'account_name' => 'Order Handling & Surcharge Income',
+                'account_type' => 'revenue',
+                'is_system' => true,
+                'is_active' => true,
+                'description' => 'Customer-billed order handling, gift wrapping, and operating order surcharges.',
+            ],
+            [
                 'account_code' => '4090',
                 'account_name' => 'Sales Discounts & Promotions',
                 'account_type' => 'revenue',

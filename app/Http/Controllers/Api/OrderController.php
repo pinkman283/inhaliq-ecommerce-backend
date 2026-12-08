@@ -53,6 +53,9 @@ class OrderController extends Controller
             ->firstOrFail();
 
         if ($this->hasOrderAccess($request, $order, OrderAccessToken::SCOPE_ORDER_AND_INVOICE, $guestAccess)) {
+            $order->setAttribute('paid_amount', $order->paid_amount);
+            $order->setAttribute('net_applied_paid_amount', $order->net_applied_paid_amount);
+            $order->setAttribute('outstanding_balance', $order->outstanding_balance);
             $order->setAttribute(
                 'event_id',
                 $order->payment_status === 'paid'
@@ -96,7 +99,11 @@ class OrderController extends Controller
         }
 
         $invoice = $order->salesInvoice;
-        if (!$invoice || !$invoice->invoice_number || $invoice->status === SalesInvoice::STATUS_DRAFT) {
+        if (
+            !$invoice
+            || !$invoice->invoice_number
+            || in_array($invoice->status, [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_VOID], true)
+        ) {
             return response()->json([
                 'message' => 'An official invoice has not been issued for this order yet.',
             ], 404);

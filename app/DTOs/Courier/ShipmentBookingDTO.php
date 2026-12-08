@@ -45,8 +45,8 @@ class ShipmentBookingDTO
             $cleanPhone = substr($cleanPhone, 2);
         }
 
-        // If order is paid, COD amount to collect is 0; otherwise total_amount
-        $codAmount = $order->payment_status === 'paid' ? 0.00 : (float) $order->total_amount;
+        // If order is paid, COD amount to collect is 0; otherwise live remaining collectible balance
+        $codAmount = $order->payment_status === 'paid' ? 0.00 : round((float) $order->outstanding_balance, 2);
         if (isset($overrides['cod_amount'])) {
             $codAmount = (float) $overrides['cod_amount'];
         }

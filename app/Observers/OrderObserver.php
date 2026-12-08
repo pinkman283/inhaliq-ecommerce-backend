@@ -38,14 +38,16 @@ class OrderObserver
         try {
             // 1. Order Status transitioned to 'delivered': Fulfill FIFO COGS and recognize Revenue
             if ($order->wasChanged('order_status') && $order->order_status === 'delivered') {
-                InventoryCostingService::fulfillOrderAndComputeCogs($order);
-                AccountingService::postOrderSale($order);
+                $freshOrder = $order->fresh(['items']) ?: $order;
+                InventoryCostingService::fulfillOrderAndComputeCogs($freshOrder);
+                AccountingService::postOrderSale($freshOrder);
             }
 
             // 2. Order Status transitioned to 'cancelled': Reverse revenue and preserve cancelled invoice state
             if ($order->wasChanged('order_status') && $order->order_status === 'cancelled') {
-                app(SalesInvoiceService::class)->cancelForOrder($order, 'Order status transitioned to cancelled');
-                AccountingService::postOrderCancellation($order);
+                $freshOrder = $order->fresh(['items']) ?: $order;
+                app(SalesInvoiceService::class)->cancelForOrder($freshOrder, 'Order status transitioned to cancelled');
+                AccountingService::postOrderCancellation($freshOrder);
             }
         } catch (\Throwable $e) {
             Log::error("[OrderObserver] Error handling status change for order #{$order->order_number}: {$e->getMessage()}", [

@@ -521,4 +521,115 @@ class Phase43RefundAdjustmentTest extends TestCase
             $this->postJson('/api/admin/adjustments', [])->assertStatus(403);
         }
     }
+
+    public function test_api_enforces_channel_matrix_caps_idempotency_and_duplicate_reversal_guards(): void
+    {
+        Sanctum::actingAs($this->admin, ['admin:access']);
+
+        $paidRes = $this->postJson('/api/admin/orders', $this->adminOrderPayload(['payment_status' => 'paid']))->assertStatus(201);
+        $paidOrderId = (int) $paidRes->json('order.id');
+        $paidTotal = (float) Order::findOrFail($paidOrderId)->total_amount;
+
+        // 1. Incompatible category/channel pairs rejected cleanly (422) even if UI bypassed
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'return_refund',
+            'settlement_channel' => 'receivable_credit',
+            'adjustment_amount' => 10,
+            'reason' => 'Invalid combo test',
+        ])->assertStatus(422);
+
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'receivable_adjustment',
+            'settlement_channel' => 'cash',
+            'adjustment_amount' => 10,
+            'reason' => 'Invalid combo test 2',
+        ])->assertStatus(422);
+
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'store_credit_conversion',
+            'settlement_channel' => 'bank_transfer',
+            'adjustment_amount' => 10,
+            'reason' => 'Invalid combo test 3',
+        ])->assertStatus(422);
+
+        // 2. Cap enforcement: monetary amount > remaining_monetary_refundable returns 422
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'price_adjustment',
+            'settlement_channel' => 'bank_transfer',
+            'adjustment_amount' => $paidTotal + 50,
+            'reason' => 'Over cap refund test',
+            'issue_immediately' => true,
+        ])->assertStatus(422);
+
+        // 3. Non-finance staff (orders.manage only) blocked (403) when issue_immediately=true, allowed for draft
+        Sanctum::actingAs($this->staff, ['admin:access']);
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'price_adjustment',
+            'settlement_channel' => 'cash',
+            'adjustment_amount' => 20,
+            'reason' => 'Unauthorized issue attempt',
+            'issue_immediately' => true,
+        ])->assertStatus(403);
+
+        $this->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'price_adjustment',
+            'settlement_channel' => 'cash',
+            'adjustment_amount' => 20,
+            'reason' => 'Authorized draft save',
+            'issue_immediately' => false,
+        ])->assertStatus(201);
+
+        // 4. Idempotency key deduplicates adjustment creation & JE posting
+        Sanctum::actingAs($this->admin, ['admin:access']);
+        $idemCreate = 'audit-idem-create-' . $paidOrderId;
+        $first = $this->withHeaders(['X-Idempotency-Key' => $idemCreate])->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'price_adjustment',
+            'settlement_channel' => 'bank_transfer',
+            'adjustment_amount' => 100,
+            'reason' => 'Idempotent adjustment issue',
+            'issue_immediately' => true,
+        ])->assertStatus(201);
+
+        $second = $this->withHeaders(['X-Idempotency-Key' => $idemCreate])->postJson('/api/admin/adjustments', [
+            'order_id' => $paidOrderId,
+            'category' => 'price_adjustment',
+            'settlement_channel' => 'bank_transfer',
+            'adjustment_amount' => 100,
+            'reason' => 'Idempotent adjustment issue',
+            'issue_immediately' => true,
+        ])->assertStatus(201);
+        $this->flushHeaders();
+
+        $adjId = (int) $first->json('data.id');
+        $this->assertSame($adjId, (int) $second->json('data.id'));
+        $this->assertEquals(100.00, (float) Order::findOrFail($paidOrderId)->amount_refunded);
+
+        // 5. Reversal permission + full reversal + duplicate reversal idempotency (no double credit)
+        Sanctum::actingAs($this->staff, ['admin:access']);
+        $this->postJson("/api/admin/adjustments/{$adjId}/reverse", ['reason' => 'No perm test'])->assertStatus(403);
+
+        Sanctum::actingAs($this->admin, ['admin:access']);
+        $jeTotalBefore = JournalEntry::count();
+        $firstReverse = $this->postJson("/api/admin/adjustments/{$adjId}/reverse", ['reason' => 'First full reversal'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'reversed');
+        $revJeId = (int) $firstReverse->json('data.reversal_journal_entry_id');
+        $this->assertGreaterThan(0, $revJeId);
+
+        // Duplicate reverse call is idempotent and never double-posts compensating JE or reduces amount_refunded again
+        $secondReverse = $this->postJson("/api/admin/adjustments/{$adjId}/reverse", ['reason' => 'Duplicate attempt'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'reversed');
+        $this->assertSame($revJeId, (int) $secondReverse->json('data.reversal_journal_entry_id'));
+
+        $this->assertEquals(0.00, (float) Order::findOrFail($paidOrderId)->amount_refunded);
+        $this->assertEquals($jeTotalBefore + 1, JournalEntry::count());
+    }
 }

@@ -38,6 +38,18 @@ class DocumentSequenceService
         );
     }
 
+    public static function nextAmendmentNumber(?int $year = null): string
+    {
+        return self::allocate(
+            documentType: 'order_amendment',
+            prefixBase: 'AMD',
+            table: 'order_amendments',
+            column: 'amendment_number',
+            scopeKey: (string) ($year ?? (int) now()->year),
+            padLength: 6
+        );
+    }
+
     public static function nextJournalEntryNumber(?CarbonInterface $date = null): string
     {
         $ymd = ($date ?? now())->format('Ymd');

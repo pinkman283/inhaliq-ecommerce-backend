@@ -24,6 +24,7 @@ class AdminProductController extends Controller
             $request,
             'products.view',
             'products.manage',
+            'orders.manage',
             'inventory.view',
             'inventory.manage',
             'inventory.adjust',
@@ -38,7 +39,11 @@ class AdminProductController extends Controller
             $query->where(function ($q) use ($search) {
                 $q->where('name', 'like', "%{$search}%")
                   ->orWhere('sku', 'like', "%{$search}%")
-                  ->orWhere('brand', 'like', "%{$search}%");
+                  ->orWhere('brand', 'like', "%{$search}%")
+                  ->orWhereHas('variants', function ($vq) use ($search) {
+                      $vq->where('sku', 'like', "%{$search}%")
+                         ->orWhere('name', 'like', "%{$search}%");
+                  });
             });
         }
 

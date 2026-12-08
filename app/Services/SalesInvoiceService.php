@@ -22,6 +22,15 @@ class SalesInvoiceService
         try {
             return DB::transaction(function () use ($order, $issuedByUserId) {
                 $existing = SalesInvoice::where('order_id', $order->id)
+                    ->where(function ($q) {
+                        $q->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+                            ->orWhere(function ($sub) {
+                                $sub->where('status', SalesInvoice::STATUS_CANCELLED)
+                                    ->whereNull('superseded_by_invoice_id');
+                            });
+                    })
+                    ->orderByDesc('revision_number')
+                    ->orderByDesc('id')
                     ->lockForUpdate()
                     ->first();
 
@@ -40,6 +49,7 @@ class SalesInvoiceService
                     'invoice_number' => $invoiceNumber,
                     'order_id' => $order->id,
                     'status' => $isCancelledOrder ? SalesInvoice::STATUS_CANCELLED : SalesInvoice::STATUS_ISSUED,
+                    'revision_number' => 1,
                     'order_number_snapshot' => $order->order_number,
                     'order_source' => $order->order_source ?? 'online',
                     'customer_name' => $order->customer_name,
@@ -49,9 +59,13 @@ class SalesInvoiceService
                     'billing_address' => $order->billing_address ?? $order->shipping_address,
                     'subtotal' => (float) $order->subtotal,
                     'discount_amount' => (float) $order->discount_amount,
+                    'promo_discount_amount' => (float) ($order->promo_discount_amount ?? 0),
+                    'manual_discount_amount' => (float) ($order->manual_discount_amount ?? 0),
                     'tax_amount' => (float) $order->tax_amount,
+                    'additional_charges_total' => (float) ($order->additional_charges_total ?? 0),
                     'shipping_amount' => (float) $order->shipping_amount,
                     'total_amount' => (float) $order->total_amount,
+                    'pricing_breakdown' => $this->buildOrderPricingBreakdown($order),
                     'currency' => 'BDT',
                     'payment_status_snapshot' => $order->payment_status ?? 'pending',
                     'payment_method' => $order->payment_method,
@@ -68,7 +82,13 @@ class SalesInvoiceService
             });
         } catch (QueryException $e) {
             if ($this->isUniqueConstraintViolation($e)) {
-                $winner = SalesInvoice::with('items')->where('order_id', $order->id)->first();
+                $winner = SalesInvoice::with('items')
+                    ->where('order_id', $order->id)
+                    ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+                    ->orderByDesc('revision_number')
+                    ->orderByDesc('id')
+                    ->first()
+                    ?? SalesInvoice::with('items')->where('order_id', $order->id)->latest('id')->first();
                 if ($winner) {
                     return $winner;
                 }
@@ -79,7 +99,13 @@ class SalesInvoiceService
 
     public function getOrIssueForOrder(Order $order, ?int $actorUserId = null): SalesInvoice
     {
-        $existing = SalesInvoice::with('items')->where('order_id', $order->id)->first();
+        $existing = SalesInvoice::with('items')
+            ->where('order_id', $order->id)
+            ->whereNull('superseded_by_invoice_id')
+            ->where('status', '!=', SalesInvoice::STATUS_VOID)
+            ->orderByDesc('revision_number')
+            ->orderByDesc('id')
+            ->first();
         if ($existing) {
             return $existing;
         }
@@ -159,6 +185,9 @@ class SalesInvoiceService
         return DB::transaction(function () use ($order, $createdByUserId) {
             $existing = SalesInvoice::with('items')
                 ->where('order_id', $order->id)
+                ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+                ->orderByDesc('revision_number')
+                ->orderByDesc('id')
                 ->lockForUpdate()
                 ->first();
 
@@ -166,10 +195,13 @@ class SalesInvoiceService
                 return $existing;
             }
 
+            $latestRev = (int) SalesInvoice::where('order_id', $order->id)->max('revision_number');
+
             $invoice = SalesInvoice::create([
                 'invoice_number' => null,
                 'order_id' => $order->id,
                 'status' => SalesInvoice::STATUS_DRAFT,
+                'revision_number' => max(1, $latestRev + ($latestRev > 0 ? 1 : 0)),
                 'order_number_snapshot' => $order->order_number,
                 'order_source' => $order->order_source ?? 'online',
                 'customer_name' => $order->customer_name,
@@ -179,9 +211,13 @@ class SalesInvoiceService
                 'billing_address' => $order->billing_address ?? $order->shipping_address,
                 'subtotal' => (float) $order->subtotal,
                 'discount_amount' => (float) $order->discount_amount,
+                'promo_discount_amount' => (float) ($order->promo_discount_amount ?? 0),
+                'manual_discount_amount' => (float) ($order->manual_discount_amount ?? 0),
                 'tax_amount' => (float) $order->tax_amount,
+                'additional_charges_total' => (float) ($order->additional_charges_total ?? 0),
                 'shipping_amount' => (float) $order->shipping_amount,
                 'total_amount' => (float) $order->total_amount,
+                'pricing_breakdown' => $this->buildOrderPricingBreakdown($order),
                 'currency' => 'BDT',
                 'payment_status_snapshot' => $order->payment_status ?? 'pending',
                 'payment_method' => $order->payment_method,
@@ -220,11 +256,17 @@ class SalesInvoiceService
         return DB::transaction(function () use ($order, $reason) {
             $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->first();
             $invoice = SalesInvoice::where('order_id', $order->id)
+                ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+                ->orderByDesc('revision_number')
+                ->orderByDesc('id')
                 ->lockForUpdate()
                 ->first();
 
             if (!$invoice) {
-                return null;
+                return SalesInvoice::where('order_id', $order->id)
+                    ->whereIn('status', [SalesInvoice::STATUS_CANCELLED, SalesInvoice::STATUS_VOID])
+                    ->orderByDesc('id')
+                    ->first();
             }
 
             if (in_array($invoice->status, [SalesInvoice::STATUS_CANCELLED, SalesInvoice::STATUS_VOID], true)) {
@@ -246,9 +288,96 @@ class SalesInvoiceService
         });
     }
 
+    /**
+     * Create a revised SalesInvoice revision FIRST, then atomically void/link the superseded invoice,
+     * and issue the new revision within the same transaction.
+     *
+     * @return array{previous: ?SalesInvoice, current: SalesInvoice}
+     */
+    public function supersedeAndReissueForAmendment(
+        Order $order,
+        ?int $actorId = null,
+        string $reason = 'Order amended',
+        ?string $amendmentNumber = null
+    ): array {
+        $order->loadMissing(['items.product', 'items.variant']);
+
+        return DB::transaction(function () use ($order, $actorId, $reason, $amendmentNumber) {
+            $previous = SalesInvoice::where('order_id', $order->id)
+                ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
+                ->orderByDesc('revision_number')
+                ->orderByDesc('id')
+                ->lockForUpdate()
+                ->first();
+
+            if ($previous && $previous->status === SalesInvoice::STATUS_DRAFT) {
+                $issued = $this->issueDraftInternal($previous, $order, $actorId);
+                return ['previous' => null, 'current' => $issued];
+            }
+
+            $nextRevision = $previous
+                ? ((int) $previous->revision_number + 1)
+                : ((int) SalesInvoice::where('order_id', $order->id)->max('revision_number') + 1);
+
+            // Step 1: Create the new invoice record first (as draft, without colliding on active issued index)
+            $newInvoice = SalesInvoice::create([
+                'invoice_number' => null,
+                'order_id' => $order->id,
+                'status' => SalesInvoice::STATUS_DRAFT,
+                'revision_number' => max(1, $nextRevision),
+                'previous_invoice_id' => $previous?->id,
+                'order_number_snapshot' => $order->order_number,
+                'order_source' => $order->order_source ?? 'online',
+                'customer_name' => $order->customer_name,
+                'customer_email' => $order->customer_email,
+                'customer_phone' => $order->customer_phone,
+                'shipping_address' => $order->shipping_address,
+                'billing_address' => $order->billing_address ?? $order->shipping_address,
+                'subtotal' => (float) $order->subtotal,
+                'discount_amount' => (float) $order->discount_amount,
+                'promo_discount_amount' => (float) ($order->promo_discount_amount ?? 0),
+                'manual_discount_amount' => (float) ($order->manual_discount_amount ?? 0),
+                'tax_amount' => (float) $order->tax_amount,
+                'additional_charges_total' => (float) ($order->additional_charges_total ?? 0),
+                'shipping_amount' => (float) $order->shipping_amount,
+                'total_amount' => (float) $order->total_amount,
+                'pricing_breakdown' => $this->buildOrderPricingBreakdown($order),
+                'currency' => 'BDT',
+                'payment_status_snapshot' => $order->payment_status ?? 'pending',
+                'payment_method' => $order->payment_method,
+                'issued_at' => null,
+                'issued_by_user_id' => $actorId ?? $order->cashier_user_id ?? $order->user_id,
+                'notes' => $order->notes,
+                'metadata' => array_filter([
+                    'amendment_number' => $amendmentNumber,
+                    'supersedes_invoice_number' => $previous?->invoice_number,
+                ]),
+            ]);
+
+            // Step 2: Void and link the previous issued invoice atomically in one immutable update
+            if ($previous) {
+                $tag = $amendmentNumber ? " ({$amendmentNumber})" : '';
+                $previous->status = SalesInvoice::STATUS_VOID;
+                $previous->cancelled_at = now();
+                $previous->void_reason = "Superseded by revision #{$newInvoice->revision_number}{$tag}: {$reason}";
+                $previous->superseded_by_invoice_id = $newInvoice->id;
+                $previous->save();
+            }
+
+            // Step 3: Issue the new invoice revision
+            $issuedNew = $this->issueDraftInternal($newInvoice, $order, $actorId);
+
+            return [
+                'previous' => $previous?->fresh('items'),
+                'current' => $issuedNew,
+            ];
+        });
+    }
+
     public function syncPaymentStatusSnapshot(Order $order): void
     {
         SalesInvoice::where('order_id', $order->id)
+            ->whereIn('status', [SalesInvoice::STATUS_DRAFT, SalesInvoice::STATUS_ISSUED])
             ->update(['payment_status_snapshot' => $order->payment_status]);
     }
 
@@ -265,7 +394,7 @@ class SalesInvoiceService
             'posRegisterSession.posRegister',
             'latestShipment',
         ]);
-        $invoice->loadMissing('items');
+        $invoice->loadMissing(['items', 'previousInvoice:id,invoice_number', 'supersededBy:id,invoice_number']);
 
         $brandName = Setting::get('store_brand_name', Setting::get('store_name', 'Store'));
         $brandLogo = Setting::get('store_brand_logo', '');
@@ -295,7 +424,16 @@ class SalesInvoiceService
                     'variant_attributes' => $item->variant_attributes ?? null,
                     'quantity' => $item->quantity,
                     'unit_price' => (float) $item->unit_price,
+                    'original_unit_price' => $item->original_unit_price !== null ? (float) $item->original_unit_price : null,
+                    'is_price_overridden' => (bool) ($item->is_price_overridden ?? false),
+                    'override_reason' => $item->override_reason ?? null,
                     'discount_amount' => (float) $item->discount_amount,
+                    'promo_discount_amount' => (float) ($item->promo_discount_amount ?? 0),
+                    'manual_discount_type' => $item->manual_discount_type ?? null,
+                    'manual_discount_value' => $item->manual_discount_value !== null ? (float) $item->manual_discount_value : null,
+                    'manual_discount_amount' => (float) ($item->manual_discount_amount ?? 0),
+                    'manual_discount_reason' => $item->manual_discount_reason ?? null,
+                    'order_manual_discount_amount' => (float) ($item->order_manual_discount_amount ?? 0),
                     'total_price' => (float) $item->total_price,
                 ];
             })
@@ -308,7 +446,16 @@ class SalesInvoiceService
                     'variant_attributes' => $item->variant_attributes ?? $item->variant?->variant_attributes ?? null,
                     'quantity' => $item->quantity,
                     'unit_price' => (float) $item->unit_price,
+                    'original_unit_price' => $item->original_unit_price !== null ? (float) $item->original_unit_price : null,
+                    'is_price_overridden' => (bool) ($item->is_price_overridden ?? false),
+                    'override_reason' => $item->override_reason ?? null,
                     'discount_amount' => (float) $item->discount_amount,
+                    'promo_discount_amount' => (float) ($item->promo_discount_amount ?? 0),
+                    'manual_discount_type' => $item->manual_discount_type ?? null,
+                    'manual_discount_value' => $item->manual_discount_value !== null ? (float) $item->manual_discount_value : null,
+                    'manual_discount_amount' => (float) ($item->manual_discount_amount ?? 0),
+                    'manual_discount_reason' => $item->manual_discount_reason ?? null,
+                    'order_manual_discount_amount' => (float) ($item->order_manual_discount_amount ?? 0),
                     'total_price' => (float) $item->total_price,
                 ];
             });
@@ -320,6 +467,13 @@ class SalesInvoiceService
             'invoice_id' => $invoice->id,
             'invoice_number' => $invoice->invoice_number,
             'invoice_status' => $invoice->status,
+            'revision_number' => (int) ($invoice->revision_number ?? 1),
+            'previous_invoice_id' => $invoice->previous_invoice_id,
+            'previous_invoice_number' => $invoice->previousInvoice?->invoice_number,
+            'superseded_by_invoice_id' => $invoice->superseded_by_invoice_id,
+            'superseded_by_invoice_number' => $invoice->supersededBy?->invoice_number,
+            'is_superseded' => $invoice->isSuperseded(),
+            'void_reason' => $invoice->void_reason,
             'issued_at' => $invoice->issued_at?->toIso8601String(),
             'order_id' => $order->id,
             'order_number' => $invoice->order_number_snapshot ?: $order->order_number,
@@ -359,6 +513,11 @@ class SalesInvoiceService
             'financials' => [
                 'subtotal' => (float) $invoice->subtotal,
                 'discount_amount' => (float) $invoice->discount_amount,
+                'promo_discount_amount' => (float) ($invoice->pricing_breakdown['promo_discount_amount'] ?? $invoice->promo_discount_amount ?? $summary['promo_discount_amount']),
+                'manual_discount_amount' => (float) ($invoice->pricing_breakdown['manual_discount_amount'] ?? $invoice->manual_discount_amount ?? $summary['manual_discount_amount']),
+                'order_manual_discount' => $invoice->pricing_breakdown['order_manual_discount'] ?? $summary['order_manual_discount'],
+                'additional_charges' => $invoice->pricing_breakdown['additional_charges'] ?? $summary['additional_charges'],
+                'additional_charges_total' => (float) ($invoice->pricing_breakdown['additional_charges_total'] ?? $invoice->additional_charges_total ?? $summary['additional_charges_total']),
                 'shipping_discount_amount' => $summary['shipping_discount_amount'],
                 'tax_amount' => (float) $invoice->tax_amount,
                 'shipping_amount' => (float) $invoice->shipping_amount,
@@ -391,9 +550,13 @@ class SalesInvoiceService
             $draft->billing_address = $order->billing_address ?? $order->shipping_address;
             $draft->subtotal = (float) $order->subtotal;
             $draft->discount_amount = (float) $order->discount_amount;
+            $draft->promo_discount_amount = (float) ($order->promo_discount_amount ?? 0);
+            $draft->manual_discount_amount = (float) ($order->manual_discount_amount ?? 0);
             $draft->tax_amount = (float) $order->tax_amount;
+            $draft->additional_charges_total = (float) ($order->additional_charges_total ?? 0);
             $draft->shipping_amount = (float) $order->shipping_amount;
             $draft->total_amount = (float) $order->total_amount;
+            $draft->pricing_breakdown = $this->buildOrderPricingBreakdown($order);
             $draft->payment_status_snapshot = $order->payment_status ?? 'pending';
             $draft->payment_method = $order->payment_method;
         }
@@ -427,11 +590,38 @@ class SalesInvoiceService
                 'variant_attributes' => $item->variant_attributes ?? $item->variant?->variant_attributes,
                 'quantity' => (int) $item->quantity,
                 'unit_price' => (float) $item->unit_price,
+                'original_unit_price' => $item->original_unit_price !== null ? (float) $item->original_unit_price : null,
+                'is_price_overridden' => (bool) ($item->is_price_overridden ?? false),
+                'override_reason' => $item->override_reason,
                 'discount_amount' => (float) ($item->discount_amount ?? 0),
+                'promo_discount_amount' => (float) ($item->promo_discount_amount ?? 0),
+                'manual_discount_type' => $item->manual_discount_type,
+                'manual_discount_value' => $item->manual_discount_value !== null ? (float) $item->manual_discount_value : null,
+                'manual_discount_amount' => (float) ($item->manual_discount_amount ?? 0),
+                'manual_discount_reason' => $item->manual_discount_reason,
+                'order_manual_discount_amount' => (float) ($item->order_manual_discount_amount ?? 0),
                 'tax_amount' => (float) ($item->tax_amount ?? 0),
                 'total_price' => (float) $item->total_price,
             ]);
         }
+    }
+
+    private function buildOrderPricingBreakdown(Order $order): array
+    {
+        $totalDiscount = round((float) $order->discount_amount, 2);
+        $manualDiscount = round((float) ($order->manual_discount_amount ?? 0.00), 2);
+        $promoDiscount = round((float) ($order->promo_discount_amount ?? 0.00), 2);
+        if ($promoDiscount <= 0 && $manualDiscount <= 0 && $totalDiscount > 0) {
+            $promoDiscount = $totalDiscount;
+        }
+
+        return [
+            'promo_discount_amount' => $promoDiscount,
+            'manual_discount_amount' => $manualDiscount,
+            'order_manual_discount' => $order->order_manual_discount ?? null,
+            'additional_charges' => $order->additional_charges ?? [],
+            'additional_charges_total' => round((float) ($order->additional_charges_total ?? 0.00), 2),
+        ];
     }
 
     private function isUniqueConstraintViolation(QueryException $e): bool
